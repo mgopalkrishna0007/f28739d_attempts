@@ -14,6 +14,31 @@
 #include "F28x_Project.h"
 #include "math.h"
 
+// Some TI compiler versions don't define M_PI in math.h
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+// ============================================================================
+// CCS Graph logging buffers (added for viewing results in CCS)
+// View with Tools > Graph > Single Time / Dual Time, 32-bit floating point.
+//   log_va, log_ia : every ISR sample  -> sampling rate 10000 Hz (40 ms window)
+//   log_p,  log_q  : every 20th sample -> sampling rate 500 Hz   (0.8 s window)
+// Buffers are placed in GS RAM because the default .bss block (RAMLS5) is small.
+// ============================================================================
+#define LOG_SIZE       400
+#define LOG_PQ_DECIM   20
+#pragma DATA_SECTION(log_va, "ramgs0")
+#pragma DATA_SECTION(log_ia, "ramgs0")
+#pragma DATA_SECTION(log_p,  "ramgs1")
+#pragma DATA_SECTION(log_q,  "ramgs1")
+float log_va[LOG_SIZE];
+float log_ia[LOG_SIZE];
+float log_p[LOG_SIZE];
+float log_q[LOG_SIZE];
+Uint16 log_idx = 0, log_pq_idx = 0, log_pq_cnt = 0;
+Uint32 isr_count = 0;           // Increments every ISR: proves the board is running
+
 // --- System Parameters ---
 float line_freq = 50;           // Nominal Grid Frequency (Hz)
 float theta = 0;                // Grid Voltage Angle (Simulated)
@@ -224,6 +249,7 @@ void initdaca(void){
 extern interrupt void epwm1_isr(void){
     // 1. Grid Voltage Simulation (Open Loop Grid)
     theta = theta + (2*M_PI*line_freq*sampling_time);
+    if (theta >= 2*M_PI) theta -= 2*M_PI;   // Wrap to keep float precision over long runs
     va = Vm*__sin(theta);
     vb = Vm*__sin(theta - 2*M_PI/3);
     vc = Vm*__sin(theta - 4*M_PI/3);
@@ -307,6 +333,18 @@ extern interrupt void epwm1_isr(void){
     dac2 = ((ia + 10)/(2 * 10))*4095;   // Scale Grid I to 0-3.3V
     DacaRegs.DACVALS.bit.DACVALS = dac1;
     DacbRegs.DACVALS.bit.DACVALS = dac2;
+
+    // 13. Log data for CCS Graph windows
+    log_va[log_idx] = va;
+    log_ia[log_idx] = ia;
+    if (++log_idx >= LOG_SIZE) log_idx = 0;
+    if (++log_pq_cnt >= LOG_PQ_DECIM) {
+        log_pq_cnt = 0;
+        log_p[log_pq_idx] = pdq;
+        log_q[log_pq_idx] = qdq;
+        if (++log_pq_idx >= LOG_SIZE) log_pq_idx = 0;
+    }
+    isr_count++;
 
     // Acknowledge Interrupt
     PieCtrlRegs.PIEACK.all = PIEACK_GROUP3;

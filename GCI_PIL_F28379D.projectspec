@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CCS project spec for the GCI PIL project on the LAUNCHXL-F28379D.
+
+  BEFORE IMPORTING: change C2000WARE_ROOT below to the folder where YOU installed
+  C2000Ware (the folder that contains "device_support"). Use forward slashes.
+
+  Import in CCS:  File > Import Projects (CCS 20+)  or
+                  Project > Import CCS Projects... (CCS 12 and older)
+  and select this file.
+-->
+<projectSpec>
+  <project
+        name="GCI_PIL_F28379D"
+        device="TMS320F28379D"
+        outputFormat="COFF"
+        launchWizard="False"
+        linkerCommandFile=""
+        >
+    <pathVariable name="C2000WARE_ROOT" path="C:/ti/c2000/C2000Ware_5_04_00_00" scope="project" />
+
+    <configuration
+        name="CPU1_RAM"
+        compilerBuildOptions="--opt_level=off -I${C2000WARE_ROOT}/device_support/f2837xd/headers/include -I${C2000WARE_ROOT}/device_support/f2837xd/common/include -v28 -ml -mt --cla_support=cla1 --float_support=fpu32 --tmu_support=tmu0 --vcu_support=vcu2 --define=CPU1 --define=_LAUNCHXL_F28379D --diag_warning=225 --diag_suppress=10063 --display_error_number"
+        linkerBuildOptions="--entry_point code_start --stack_size=0x100 --heap_size=0x200" />
+
+    <!-- Source files are LINKED, so edits in CCS change the files in this repository -->
+    <file action="link" path="src/main.c"                         targetDirectory="" />
+    <file action="link" path="src/F2837xD_Adc.c"                  targetDirectory="device" />
+    <file action="link" path="src/F2837xD_CpuTimers.c"            targetDirectory="device" />
+    <file action="link" path="src/F2837xD_DefaultISR.c"           targetDirectory="device" />
+    <file action="link" path="src/F2837xD_EPwm.c"                 targetDirectory="device" />
+    <file action="link" path="src/F2837xD_GlobalVariableDefs.c"   targetDirectory="device" />
+    <file action="link" path="src/F2837xD_Gpio.c"                 targetDirectory="device" />
+    <file action="link" path="src/F2837xD_Ipc.c"                  targetDirectory="device" />
+    <file action="link" path="src/F2837xD_PieCtrl.c"              targetDirectory="device" />
+    <file action="link" path="src/F2837xD_PieVect.c"              targetDirectory="device" />
+    <file action="link" path="src/F2837xD_SysCtrl.c"              targetDirectory="device" />
+    <file action="link" path="src/F2837xD_CodeStartBranch.asm"    targetDirectory="device" />
+    <file action="link" path="src/F2837xD_usDelay.asm"            targetDirectory="device" />
+    <file action="link" path="src/2837xD_RAM_lnk_cpu1.cmd"        targetDirectory="" />
+    <file action="link" path="src/F2837xD_Headers_nonBIOS_cpu1.cmd" targetDirectory="" />
+    <file action="copy" path="src/testTargetConfiguration.ccxml"  targetDirectory="targetConfigs" />
+  </project>
+</projectSpec>
