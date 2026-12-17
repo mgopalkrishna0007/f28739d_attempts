@@ -1,0 +1,3 @@
+preset 0, 1.500 s: Vdc=943.9 V  Im=0.00 A  THD ig=27.51/42.48/31.77 %  THD il=29.85 %  ig_rms=16.19 A  il_rms=10.53 A  PF=0.9063  f_pll=50.0016 Hz  duty_sat=212
+preset 1, 3.000 s: Vdc=900.0 V  Im=14.19 A  THD ig=3.20/3.14/3.20 %  THD il=29.85 %  ig_rms=10.06 A  il_rms=10.53 A  PF=0.9980  f_pll=49.9986 Hz  duty_sat=0
+preset 1, 1.500 s: Vdc=900.0 V  Im=14.20 A  THD ig=1.18/1.12/1.18 %  THD il=29.85 %  ig_rms=10.06 A  il_rms=10.53 A  PF=0.9988  f_pll=49.9986 Hz  duty_sat=0

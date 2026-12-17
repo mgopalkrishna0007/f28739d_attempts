@@ -28,5 +28,9 @@ The implementation utilizes a **Synchronous Reference Frame (SRF) PLL** for grid
 2.  **Software:** Import the `src` files into Code Composer Studio (CCS).
 3.  **PIL Simulation:** The code is set to PIL Mode. Use the CCS Expression Window to change `pref` (Active Power) or `qref` (Reactive Power) in real-time.
 
+## Second project: PLL + repetitive-control SAPF
+
+The folder [`pll_rc_sapf/`](./pll_rc_sapf) is a C version of the Simulink model `PLL_RC.slx`. That model is a 3-phase shunt active power filter with a PLL, a DC-link PI and a repetitive current controller. It runs on the same LaunchPad as a separate CCS project (`PLL_RC_SAPF.projectspec`). The power circuit is simulated on the board. The folder also contains a PC validation against an independent switched-circuit simulation. See [`pll_rc_sapf/README.md`](./pll_rc_sapf/README.md).
+
 ## Author
 **Rohan** - *Electrical Engineering*

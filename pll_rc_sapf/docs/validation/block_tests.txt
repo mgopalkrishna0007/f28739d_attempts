@@ -1,0 +1,27 @@
+RC Control (conventional): krc*Kr(z) z^-(N-l-1) q(z) / (1 - z^-(N-1) q(z))
+  PASS  phase a: output vs transfer function                       max error 1.46e-07 (rel) (limit 1e-05 (rel))
+  PASS  phase b: output vs transfer function                       max error 2.99e-07 (rel) (limit 1e-05 (rel))
+  PASS  phase c: output vs transfer function                       max error 1.84e-07 (rel) (limit 1e-05 (rel))
+RC Control (modified): ... q(z)(2 - z^-(N-1) q(z)) / (1 - z^-(N-1) q(z))^2
+  PASS  phase a: output vs transfer function                       max error 2.68e-07 (rel) (limit 1e-05 (rel))
+  PASS  phase b: output vs transfer function                       max error 3.99e-07 (rel) (limit 1e-05 (rel))
+  PASS  phase c: output vs transfer function                       max error 5.66e-07 (rel) (limit 1e-05 (rel))
+LPF + Voltage Regulator PI (Kp=5, Ki=10, limits 0..30, clamping)
+  PASS  LPF output vs backward-Euler wc/(s+wc)                     max error 0.000977 V (limit 0.05 V)
+  PASS  PI output Im vs Simulink PID (Forward Euler, clamping)     max error 8.67e-06 A (limit 0.001 A)
+  PASS  PI saturates at 30 A while Vdc is low                      max error 0 (limit 0)
+  PASS  PI saturates at 0 A while Vdc is high                      max error 0 (limit 0)
+  info: LPF at 1e-4 s vs continuous filter: one-sample difference 4.69e-04
+PLL (sine aligned, Kp_LF=0.2, Ki_LF=0.8, per-unit loop filter)
+  PASS  locked at 50 Hz: |U_a - v_a/311| (t = 1.2..1.5 s)          max error 0.000314 (limit 0.02)
+  PASS  frequency estimate at 50 Hz                                max error 0.000332 Hz (limit 0.01 Hz)
+  PASS  frequency estimate after a step to 49.5 Hz                 max error 0.000279 Hz (limit 0.02 Hz)
+  PASS  locked at 49.5 Hz: |U_a - v_a/311| (t > 2.8 s)             max error 0.000222 (limit 0.02)
+  info: |U_a - v_a/311| stays below 0.05 from t = 0.031 s (initial phase error 0.7 rad)
+PWM Generator (SVM, two-level)
+  PASS  line-line average voltage = reference (linear range)       max error 9.75e-05 V (limit 0.02 V)
+  PASS  min-max zero sequence: max(d) + min(d) = 1 (linear range)  max error 9e-08 (limit 1e-05)
+  PASS  duty limited to [0, 1] when over-modulated                 max error 0 (limit 0)
+  info: 433 of 5000 samples were outside the linear range
+
+ALL BLOCK TESTS PASSED
