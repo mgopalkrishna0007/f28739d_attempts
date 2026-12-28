@@ -2,8 +2,8 @@
 <!--
   CCS project spec: PLL + repetitive-control SAPF (PLL_RC.slx) on the LAUNCHXL-F28379D.
 
-  BEFORE IMPORTING: set C2000WARE_ROOT below to the same C2000Ware folder you
-  used for GCI_PIL_F28379D (the folder that contains "device_support").
+  C2000WARE_ROOT below is your C2000Ware 6.00 folder (the folder that contains
+  "device_support"). Change it if C2000Ware is installed somewhere else.
 
   Import in CCS:  File > Import Projects (CCS 20+)  or
                   Project > Import CCS Projects... (CCS 12 and older)
@@ -19,7 +19,7 @@
         launchWizard="False"
         linkerCommandFile=""
         >
-    <pathVariable name="C2000WARE_ROOT" path="C:/ti/c2000/C2000Ware_5_04_00_00" scope="project" />
+    <pathVariable name="C2000WARE_ROOT" path="C:\ti\c2000\C2000Ware_6_00_00_00" scope="project" />
 
     <configuration
         name="CPU1_RAM"

@@ -2,26 +2,28 @@
  * main.c - PLL + repetitive-control shunt active power filter (PLL_RC.slx)
  *          on the TMS320F28379D LaunchPad, processor-in-the-loop.
  *
- * Every 100 us (ePWM1 interrupt, 10 kHz):
- *   sapf_step(): measure the simulated power circuit -> PLL, DC-link PI,
- *                reference, repetitive controller, SVM -> advance the power
- *                circuit by 100 us with the new duty cycles.
+ * Every 100 us (ePWM1 interrupt at the carrier valley, 10 kHz):
+ *   sapf_step(): sample the simulated power circuit (middle of the zero
+ *                vector), run the controller (PLL, DC-link PI, reference,
+ *                repetitive controller, SVM), then simulate the switched
+ *                power circuit for the next 100 us in 20 steps of 5 us.
  * Background loop:
- *   sapf_meter_update(): THD / rms / power factor of the last 20 ms cycle,
- *   and the restart command.
+ *   sapf_meter_update(): THD / rms / power factor of the last 20 ms cycle
+ *   sapf_trend_update(): moves new trend points into the trend buffers
+ *   restart command
  *
- * Nothing comes from the ADCs: the grid, line, rectifier load, filter
- * inductor, inverter and DC link are all simulated in sapf_rc.c, so the
+ * Nothing comes from the ADCs: grid, line, rectifier load, coupling
+ * inductor, IGBT bridge and DC link are all simulated in sapf_rc.c, so the
  * board alone shows the whole system. The duty cycles are also sent to
  * ePWM1..3 (GPIO0..5) and two currents to DAC A/B, for an oscilloscope.
  *
- * In CCS (see README.md):
- *   Expressions: sapf.Vdc  sapf.Im  sapf.thd_ig[0]  sapf.thd_il  sapf.pf_grid
- *                sapf.pll_f  sapf.t  isr_us  preset  restart  sapf_p.krc ...
- *   Graphs:      log_ig_a, log_il_a, log_if_a, log_vpcc_a, log_istar_a
- *                (400 samples, 10000 Hz: the last two cycles)
- *                trend_vdc, trend_im, trend_thd (600 samples, 200 Hz: the
- *                first 3 s after a (re)start, a load step or trend_rearm)
+ * In CCS see README.md section 1 for the full list. In short:
+ *   Expressions: sapf.Vdc sapf.vdc_ref_now sapf.Im sapf.thd_ig[0] sapf.pf_grid
+ *                isr_us isr_us_max preset restart pause sapf_p.Vdc_ref ...
+ *   Graphs:      scope_ig_a/_b/_c, scope_if_*, scope_il_*, scope_vpcc_*
+ *                (1000 points, one 50 Hz cycle, refreshed every cycle)
+ *                trend_vdc, trend_vref, trend_im, trend_thd
+ *                (2000 points, 10 ms apart = 20 s, then scrolling)
  */
 #include "F28x_Project.h"
 #include "sapf_rc.h"
@@ -32,40 +34,44 @@
 #pragma DATA_SECTION(sapf, "sapf_state")
 SapfState  sapf;        /* everything that is computed            */
 SapfParams sapf_p;      /* every parameter, editable while running */
+SapfScope  scope;       /* scope.dec, scope.single, scope.arm      */
+#pragma DATA_SECTION(trend, "sapf_state")
+SapfTrend  trend;       /* trend.roll                              */
 
 /* commands, written from the CCS Expressions window */
 volatile int16_t preset  = SAPF_PRESET_TUNED; /* 0: exact SLX values, 1: tuned       */
 volatile int16_t restart = 0;   /* 1: load `preset` and restart from t = 0
                                    2: restart from t = 0 with the edited sapf_p      */
-volatile int16_t pause   = 0;   /* 1: freeze the simulation                          */
-volatile float   step_Rload = 0.0f; /* > 0: change the load resistance to this value
-                                       now and record a new 3 s trend from this moment */
-volatile int16_t trend_rearm = 0;   /* 1: record a new 3 s trend from now              */
+volatile int16_t pause   = 0;   /* 1: freeze the simulation and all graph buffers    */
+volatile float   step_Rload = 0.0f; /* > 0: change the load resistance to this value */
 
 /* ------------------------------------------------------------------ */
-/* CCS graph buffers                                                   */
+/* CCS graph buffers (32-bit float)                                    */
 /* ------------------------------------------------------------------ */
-#define LOG_N      400          /* two 50 Hz cycles at 10 kHz          */
-#define TREND_N    600          /* 3 s at 200 Hz                       */
-#define TREND_DEC  50           /* one trend point every 50 samples    */
-
-#pragma DATA_SECTION(log_vpcc_a,  "sapf_logs")
-#pragma DATA_SECTION(log_ig_a,    "sapf_logs")
-#pragma DATA_SECTION(log_il_a,    "sapf_logs")
-#pragma DATA_SECTION(log_if_a,    "sapf_logs")
-#pragma DATA_SECTION(log_istar_a, "sapf_logs")
-#pragma DATA_SECTION(trend_vdc,   "sapf_logs")
-#pragma DATA_SECTION(trend_im,    "sapf_logs")
-#pragma DATA_SECTION(trend_thd,   "sapf_logs")
-float log_vpcc_a[LOG_N];        /* V  PCC voltage, phase a                       */
-float log_ig_a[LOG_N];          /* A  grid current, phase a                      */
-float log_il_a[LOG_N];          /* A  load current, phase a                      */
-float log_if_a[LOG_N];          /* A  filter current, phase a (PCC -> inverter)  */
-float log_istar_a[LOG_N];       /* A  reference grid current, phase a            */
-float trend_vdc[TREND_N];       /* V  DC-link voltage                            */
-float trend_im[TREND_N];        /* A  Im (voltage regulator output)              */
-float trend_thd[TREND_N];       /* %  THD of the grid current, phase a           */
-Uint16 log_i = 0, trend_n = 0, trend_div = 0;
+#pragma DATA_SECTION(scope_vpcc_a, "sapf_logs")
+#pragma DATA_SECTION(scope_vpcc_b, "sapf_logs")
+#pragma DATA_SECTION(scope_vpcc_c, "sapf_logs")
+#pragma DATA_SECTION(scope_ig_a,   "sapf_logs")
+#pragma DATA_SECTION(scope_ig_b,   "sapf_logs")
+#pragma DATA_SECTION(scope_ig_c,   "sapf_logs")
+#pragma DATA_SECTION(scope_il_a,   "sapf_logs")
+#pragma DATA_SECTION(scope_il_b,   "sapf_logs")
+#pragma DATA_SECTION(scope_il_c,   "sapf_logs")
+#pragma DATA_SECTION(scope_if_a,   "sapf_logs")
+#pragma DATA_SECTION(scope_if_b,   "sapf_logs")
+#pragma DATA_SECTION(scope_if_c,   "sapf_logs")
+#pragma DATA_SECTION(trend_vdc,    "sapf_logs")
+#pragma DATA_SECTION(trend_vref,   "sapf_logs")
+#pragma DATA_SECTION(trend_im,     "sapf_logs")
+#pragma DATA_SECTION(trend_thd,    "sapf_logs")
+float scope_vpcc_a[SAPF_SCOPE_N], scope_vpcc_b[SAPF_SCOPE_N], scope_vpcc_c[SAPF_SCOPE_N]; /* V */
+float scope_ig_a[SAPF_SCOPE_N],   scope_ig_b[SAPF_SCOPE_N],   scope_ig_c[SAPF_SCOPE_N];   /* A grid    */
+float scope_il_a[SAPF_SCOPE_N],   scope_il_b[SAPF_SCOPE_N],   scope_il_c[SAPF_SCOPE_N];   /* A load    */
+float scope_if_a[SAPF_SCOPE_N],   scope_if_b[SAPF_SCOPE_N],   scope_if_c[SAPF_SCOPE_N];   /* A filter  */
+float trend_vdc[SAPF_TREND_N];  /* V  DC-link voltage                           */
+float trend_vref[SAPF_TREND_N]; /* V  DC-link voltage reference                 */
+float trend_im[SAPF_TREND_N];   /* A  Im (voltage-regulator output)             */
+float trend_thd[SAPF_TREND_N];  /* %  THD of the grid current, phase a          */
 
 /* CPU time of the control interrupt */
 float  isr_us = 0.0f, isr_us_max = 0.0f;    /* us out of the 100 us period */
@@ -92,6 +98,16 @@ void main(void)
     PieVectTable.EPWM1_INT = &epwm1_isr;
     EDIS;
 
+    scope.ch[0] = scope_vpcc_a; scope.ch[1]  = scope_vpcc_b; scope.ch[2]  = scope_vpcc_c;
+    scope.ch[3] = scope_ig_a;   scope.ch[4]  = scope_ig_b;   scope.ch[5]  = scope_ig_c;
+    scope.ch[6] = scope_il_a;   scope.ch[7]  = scope_il_b;   scope.ch[8]  = scope_il_c;
+    scope.ch[9] = scope_if_a;   scope.ch[10] = scope_if_b;   scope.ch[11] = scope_if_c;
+    scope.dec = 4;              /* one point every 4 x 5 us = 20 us: 1000 points = 20 ms */
+    scope.single = 0;           /* new capture every grid cycle                          */
+    scope.hook = 0;
+    trend.vdc = trend_vdc; trend.vref = trend_vref; trend.im = trend_im; trend.thd = trend_thd;
+    trend.roll = 1;             /* fill 20 s, then keep scrolling                        */
+
     setup_gpio();
     setup_dac();
     reset_simulation(1);
@@ -103,7 +119,8 @@ void main(void)
     ERTM;
 
     for (;;) {
-        sapf_meter_update(&sapf);       /* THD etc. once per completed cycle */
+        sapf_meter_update(&sapf);       /* THD etc. once per completed cycle   */
+        sapf_trend_update(&trend);      /* new trend points (and scrolling)    */
 
         if (restart) {
             DINT;
@@ -115,7 +132,7 @@ void main(void)
 }
 
 /* ================================================================== */
-/* 10 kHz control + simulation interrupt (carrier valley of ePWM1)     */
+/* 10 kHz interrupt at the valley of the ePWM1 counter                 */
 /* ================================================================== */
 __interrupt void epwm1_isr(void)
 {
@@ -124,43 +141,21 @@ __interrupt void epwm1_isr(void)
     if (step_Rload > 0.0f) {            /* load step requested from CCS */
         sapf_p.Rload = step_Rload;
         step_Rload = 0.0f;
-        trend_rearm = 1;
-    }
-    if (trend_rearm) {
-        trend_n = 0;
-        trend_div = 0;
-        trend_rearm = 0;
     }
 
     if (!pause) {
-        sapf_step(&sapf, &sapf_p);      /* sapf.ig etc. now hold the values at t_k */
-
-        /* waveform buffers: sample k at index k mod 400 -> two whole cycles */
-        log_vpcc_a[log_i]  = sapf.vpcc[0];
-        log_ig_a[log_i]    = sapf.ig[0];
-        log_il_a[log_i]    = sapf.il[0];
-        log_if_a[log_i]    = sapf.iff[0];
-        log_istar_a[log_i] = sapf.istar[0];
-        if (++log_i >= LOG_N) log_i = 0;
-
-        /* trend buffers: first 3 s after a (re)start */
-        if (trend_div == 0 && trend_n < TREND_N) {
-            trend_vdc[trend_n] = sapf.Vdc;
-            trend_im[trend_n]  = sapf.Im;
-            trend_thd[trend_n] = sapf.thd_ig[0];
-            trend_n++;
-        }
-        if (++trend_div >= TREND_DEC) trend_div = 0;
+        sapf_step(&sapf, &sapf_p, &scope);   /* controller + 20 x 5 us of circuit */
+        sapf_trend_sample(&trend, &sapf);
 
         /* the duty cycles on the real PWM pins (high while CTR > CMPA) */
-        EPwm1Regs.CMPA.bit.CMPA = (Uint16)((float)PWM_TBPRD * (1.0f - sapf.duty_applied[0]));
-        EPwm2Regs.CMPA.bit.CMPA = (Uint16)((float)PWM_TBPRD * (1.0f - sapf.duty_applied[1]));
-        EPwm3Regs.CMPA.bit.CMPA = (Uint16)((float)PWM_TBPRD * (1.0f - sapf.duty_applied[2]));
+        EPwm1Regs.CMPA.bit.CMPA = (Uint16)((float)PWM_TBPRD * (1.0f - sapf.duty[0]));
+        EPwm2Regs.CMPA.bit.CMPA = (Uint16)((float)PWM_TBPRD * (1.0f - sapf.duty[1]));
+        EPwm3Regs.CMPA.bit.CMPA = (Uint16)((float)PWM_TBPRD * (1.0f - sapf.duty[2]));
 
         /* DAC A: grid current a, DAC B: load current a; +-30 A -> 0..4095 */
         {
-            float da = 2048.0f + sapf.ig[0] * (2047.0f / 30.0f);
-            float db = 2048.0f + sapf.il[0] * (2047.0f / 30.0f);
+            float da = 2048.0f + sapf.smp_ig[0] * (2047.0f / 30.0f);
+            float db = 2048.0f + sapf.smp_il[0] * (2047.0f / 30.0f);
             if (da < 0.0f) da = 0.0f;
             if (da > 4095.0f) da = 4095.0f;
             if (db < 0.0f) db = 0.0f;
@@ -170,7 +165,7 @@ __interrupt void epwm1_isr(void)
         }
     }
 
-    /* time spent since the carrier valley (TBCLK = 10 ns) */
+    /* time spent since the counter valley (TBCLK = 10 ns) */
     elapsed = EPwm1Regs.TBSTS.bit.CTRDIR ? EPwm1Regs.TBCTR
                                          : (Uint16)(2U * PWM_TBPRD - EPwm1Regs.TBCTR);
     isr_us = (float)elapsed * 0.01f;
@@ -184,16 +179,10 @@ __interrupt void epwm1_isr(void)
 /* ================================================================== */
 static void reset_simulation(int16_t load_preset)
 {
-    Uint16 i;
     if (load_preset) sapf_params_preset(&sapf_p, preset);
     sapf_init(&sapf, &sapf_p);
-    for (i = 0; i < LOG_N; i++) {
-        log_vpcc_a[i] = log_ig_a[i] = log_il_a[i] = log_if_a[i] = log_istar_a[i] = 0.0f;
-    }
-    for (i = 0; i < TREND_N; i++) trend_vdc[i] = trend_im[i] = trend_thd[i] = 0.0f;
-    log_i = 0;
-    trend_n = 0;
-    trend_div = 0;
+    sapf_scope_reset(&scope);
+    sapf_trend_reset(&trend);
     isr_us_max = 0.0f;
 }
 
@@ -241,7 +230,7 @@ static void setup_epwm(void)
     setup_one_epwm(&EPwm2Regs, 0);
     setup_one_epwm(&EPwm3Regs, 0);
 
-    EPwm1Regs.ETSEL.bit.INTSEL = 1;     /* interrupt at CTR = 0 (carrier valley) */
+    EPwm1Regs.ETSEL.bit.INTSEL = 1;     /* interrupt at CTR = 0 (counter valley) */
     EPwm1Regs.ETSEL.bit.INTEN = 1;
     EPwm1Regs.ETPS.bit.INTPRD = 1;
     EPwm1Regs.ETCLR.bit.INT = 1;

@@ -1,86 +1,82 @@
 /*
  * sapf_rc.c - PLL + repetitive-controller shunt active power filter
- *             (C version of PLL_RC.slx) and the power-circuit model that
- *             replaces the SimPowerSystems part for processor-in-the-loop.
+ *             (C version of PLL_RC.slx) and the switched power-circuit model
+ *             that replaces the SimPowerSystems part for processor-in-the-loop.
  *
- * Block-by-block map to the Simulink model (see README.md, section 3):
+ * Rates:
+ *   base step h = 5 us (powergui / fixed step / PWM Generator Ts of the SLX):
+ *       power circuit, PWM comparator
+ *   control step Ts = 100 us = carrier period, one sapf_step() call:
+ *       sampling, reference, repetitive controller, PWM reference
+ *   LPF, PI and PLL: every h with ctrl_at_h = 1 (SLX: PI sample time
+ *       inherited, PLL Ts = 5e-6), every Ts with ctrl_at_h = 0 (DSP)
+ *
+ * Block-by-block map to the Simulink model (see README.md):
  *
  *   SLX block                                   here
  *   ------------------------------------------  ------------------------------
- *   Inverter + DC link / LPF (Butterworth, N=1)  sapf_block_lpf()   -> vdc_f
- *   Controller / Voltage Regulator (PI)          sapf_block_pi()    -> Im
+ *   Inverter + DC link / LPF (Butterworth, N=1)  sapf_block_lpf()     h or Ts
+ *   Controller / Voltage Regulator (PI)          sapf_block_pi()      h or Ts
  *   Reference Generator / Sinusoidal
- *     Measurement (PLL, Three-Phase)             sapf_block_pll()   -> pll_*
- *   Reference Generator / Unity Vector [U]       sapf_block_pll()   -> U[]
- *   Product1..3, Sum4..6 (I* - Iabc)             controller_step()  -> ierr[]
- *   RC Control / Step1 x error                   controller_step()  -> rc_on
+ *     Measurement (PLL, Three-Phase)             sapf_block_pll()     h or Ts
+ *   Reference Generator / Unity Vector [U]       sapf_block_pll()     h or Ts
+ *   Product1..3, Sum4..6 (I* - Iabc), Step1      sapf_step()          at t_k
  *   RC Control / Sum1, FIR1, Delay1 (z^-197),
- *     Delay2 (z^-2), Transfer Fcn Kr(z), Gain1   sapf_block_rc()    -> vrc[]
+ *     Delay2 (z^-2), Transfer Fcn Kr(z), Gain1   sapf_block_rc()      at t_k
  *   RC Control / Sum (+ Vpcc), PWM Generator
- *     (three-phase, two-level, SVM)              sapf_block_pwm()   -> duty[]
+ *     (three-phase, two-level, SVM, symmetric)   sapf_block_pwm_sample() at t_k
+ *                                                sapf_block_pwm_gates()  every h
  *   Universal Bridge + DC LINK Capacitor,
  *   Filter, Line Parameters, AC sources,
- *   Rectified load (diode bridge + R)            plant_measure(), plant_advance()
+ *   Rectified load (diode bridge + R)            plant_outputs(), plant_advance()
  *
- * Power-circuit model (averaged over one PWM period, exact at the sampling
- * instants of a symmetric PWM):
+ * Power-circuit model (switched: the inverter pole voltages are 0 or Vdc in
+ * every 5 us step, so the 10 kHz current ripple is simulated):
  *   Ls dig/dt = vs  - Rs ig  - vpcc          grid branch
  *   Lf dif/dt = vpcc - u - Rf if             filter branch (if: PCC -> inverter)
  *   ig = il + if                             KCL at the PCC
- *   il = diode bridge (instantaneous commutation) feeding Rload (+ Lload)
- *   Cdc dVdc/dt = sum_x d_x if_x             DC link
- * The line inductance (10 uH) is tiny compared with Lf (2 mH); eliminating the
- * PCC voltage gives one state per phase, lam = (Ls+Lf) if + Ls il, which stays
- * continuous when the rectifier commutates:
- *   dlam/dt = vs - u - Rs il - (Rs+Rf) if
+ *   Cdc dVdc/dt = sum_x g_x if_x             DC link, g_x = upper-switch gate
+ * With lam = (Ls+Lf) if + Ls il (one state per phase):
+ *   dlam/dt = vs - u - Rs il - (Rs+Rf) if,   if = (lam - Ls il)/(Ls+Lf)
+ * Diode rectifier with R load: two diodes conduct, I = (v+ - v-)/R. When the
+ * free phase passes the conducting one, both conduct (commutation overlap,
+ * ~55 us at 13 A): the incoming current grows with
+ *   d(i_in)/dt = (v_in - v_out) / (2 Leq),   Leq = Ls Lf/(Ls+Lf),
+ * both PCC voltages sit at their average (the notches of the SLX scopes),
+ * and the commutation ends when i_in reaches I.
  */
 #include <string.h>
 #include "sapf_rc.h"
 
 /* ---- maths: TMU instructions on the F28379D, libm on a PC ---------------- */
+#define TWO_PI      6.28318530717958647692f
 #if defined(__TMS320C28XX_TMU__)
-#define SAPF_SIN(x)   __sin(x)
-#define SAPF_COS(x)   __cos(x)
+#define SAPF_SINPU(x) __sinpuf32(x)     /* sin(2 pi x) */
+#define SAPF_COSPU(x) __cospuf32(x)     /* cos(2 pi x) */
 #define SAPF_SQRT(x)  __sqrt(x)
+#define SAPF_INLINE   static __inline
 #else
 #include <math.h>
-#define SAPF_SIN(x)   sinf(x)
-#define SAPF_COS(x)   cosf(x)
+#define SAPF_SINPU(x) sinf(TWO_PI * (x))
+#define SAPF_COSPU(x) cosf(TWO_PI * (x))
 #define SAPF_SQRT(x)  sqrtf(x)
+#define SAPF_INLINE   static inline
 #endif
 
-#define TWO_PI      6.28318530717958647692f
 #define SQRT3_2     0.86602540378443864676f
 #define INV_SQRT3   0.57735026918962576451f
+#define ONE_THIRD   0.33333333333333333333f
 #define VDC_MIN     1.0f        /* V, avoids /0 in the modulator at t = 0 */
 
-static float clampf(float x, float lo, float hi)
+SAPF_INLINE float clampf(float x, float lo, float hi)
 {
     return (x < lo) ? lo : ((x > hi) ? hi : x);
 }
 
-/* phase voltages of the source for a grid phase ph (cycles):
-   a = 0 deg, b = -120 deg, c = +120 deg (AC Voltage Source, 1, 2) */
-static void grid_voltages(float ph, float Vpk, float v[3])
+/* 1 - exp(-x) for the small x = wc*h of the LPF (error < x^4/24) */
+SAPF_INLINE float one_minus_exp(float x)
 {
-    float th = TWO_PI * ph;
-    float sn = SAPF_SIN(th);
-    float cs = SAPF_COS(th);
-    v[0] = Vpk * sn;
-    v[1] = Vpk * (-0.5f * sn - SQRT3_2 * cs);
-    v[2] = -v[0] - v[1];
-}
-
-/* index of the largest / smallest of three values */
-static void max_min3(const float v[3], int16_t *imax, int16_t *imin)
-{
-    int16_t a = 0, b = 0, x;
-    for (x = 1; x < 3; x++) {
-        if (v[x] > v[a]) a = x;
-        if (v[x] < v[b]) b = x;
-    }
-    *imax = a;
-    *imin = b;
+    return x * (1.0f - 0.5f * x * (1.0f - x * ONE_THIRD));
 }
 
 /* ========================================================================= */
@@ -100,7 +96,10 @@ void sapf_params_preset(SapfParams *p, int16_t preset)
     p->Rload   = 40.0f;       /* Rectified load / Series RLC Branch1: R          */
     p->Lload   = 0.0f;        /* Rectified load / Series RLC Branch1: L          */
 
-    p->Ts      = 1e-4f;       /* RC rate (Rate Transition: 1e-4)                 */
+    p->Ts      = 1e-4f;       /* Rate Transition: 1e-4; carrier 1/fsw = 1e-4     */
+    p->h       = 5e-6f;       /* powergui / fixed step / PLL Ts / PWM Ts: 5e-6   */
+    p->pwm_exact = 0;         /* PWM Generator sampled at 5 us, as in the SLX    */
+    p->ctrl_at_h = 1;         /* PI (inherited) and PLL (Ts = 5e-6) every 5 us   */
 
     p->Vdc_ref = 900.0f;      /* Controller / Constant1                          */
     p->Kp_vdc  = 5.0f;        /* Voltage Regulator / PI Controller: P            */
@@ -108,6 +107,20 @@ void sapf_params_preset(SapfParams *p, int16_t preset)
     p->Im_min  = 0.0f;        /* lower saturation limit                          */
     p->Im_max  = 30.0f;       /* upper saturation limit                          */
     p->Im_init = 0.0f;        /* InitialConditionForIntegrator                   */
+
+    /* Vdc reference steps: 900 V 3 s, 1000 V 3 s, 800 V 2 s, 700 V 3 s,
+       1100 V 3 s, 900 V 3 s (then 900 V stays). The first 3 s equal the
+       SLX (Constant1 = 900 V). Set vref_profile = 0 to use Vdc_ref only.  */
+    p->vref_profile = 1;
+    p->vref_steps   = 6;
+    p->vref_dur[0] = 3.0f;  p->vref_val[0] = 900.0f;
+    p->vref_dur[1] = 3.0f;  p->vref_val[1] = 1000.0f;
+    p->vref_dur[2] = 2.0f;  p->vref_val[2] = 800.0f;
+    p->vref_dur[3] = 3.0f;  p->vref_val[3] = 700.0f;
+    p->vref_dur[4] = 3.0f;  p->vref_val[4] = 1100.0f;
+    p->vref_dur[5] = 3.0f;  p->vref_val[5] = 900.0f;
+    p->vref_dur[6] = 1.0f;  p->vref_val[6] = 900.0f;
+    p->vref_dur[7] = 1.0f;  p->vref_val[7] = 900.0f;
 
     p->lpf_wc  = 100.0f * 3.14159265358979f;  /* LPF: Wlo = 100*pi rad/s, N = 1  */
     p->lpf_start_at_vdc0 = 0;                 /* analog filter starts from 0 V   */
@@ -128,174 +141,75 @@ void sapf_params_preset(SapfParams *p, int16_t preset)
     p->rc_l    = 2;           /* Delay2 = 2, Delay1 = 200 - 2 - 1 = 197          */
     p->rc_modified = 0;       /* Delay(199)/FIR2/Gain 2/Sum2 are commented out   */
     p->use_vpcc_ff = 1;       /* RC Control / Sum: RC output + Vpcc              */
-    p->ctrl_delay  = 0;       /* Simulink: PWM samples the new reference at t_k  */
+    p->ctrl_delay  = 1;       /* the new reference acts one carrier period later.
+                                 Calibrated on the report (Fig. 6.6-6.8): with this
+                                 delay the start-up matches (Vdc ~1100 V at 0.1 s,
+                                 Im at 0 from 0.05 s, ~300 A grid current peak);
+                                 without it Vdc only reaches ~975 V.             */
 
     if (preset == SAPF_PRESET_TUNED) {
         /* Section 6.7 of the report ("planned tuning"):
            - DC-link PI slowed to a few hertz of bandwidth, integrator started
              at the expected Im, clamping anti-windup kept;
            - capacitor, measurement filter and reference start at the same
-             voltage, so there is no start-up transient.
+             voltage, so there is no start-up transient;
+           - LPF, PI and PLL at the 10 kHz sampling rate of the controller;
+           - exact PWM switching instants (see pwm_exact).
+           The one-period delay (ctrl_delay = 1) is the same as in the SLX and
+           is what l = 2 was designed for.
            The RC itself (kr, l, q, Kr(z)) is left exactly as in the SLX.     */
         p->Vdc0    = 900.0f;
         p->lpf_start_at_vdc0 = 1;
         p->Kp_vdc  = 0.1f;
         p->Ki_vdc  = 1.0f;
         p->Im_init = 14.0f;   /* = P_load / (1.5*Vs_pk) for the 40 ohm load      */
-        p->ctrl_delay = 1;    /* the delay that l = 2 was designed for           */
+        p->pwm_exact  = 1;    /* switching instants as a real DSP PWM (10 ns), not
+                                 rounded to 5 us: with 10 us pulse steps the RC
+                                 alone cannot hold the current (THD 35-80 %)  */
+        p->ctrl_at_h  = 0;    /* the whole controller at the sampling rate      */
         p->rc_enable_time = 0.0f;  /* PLL is locked from t = 0, so no reason to wait;
                                       with the inverter on and the RC off, the
                                       sampled feed-forward lags the grid and
-                                      charges the DC link (to ~1250 V by 0.1 s) */
+                                      charges the DC link                       */
     }
 }
 
-/* ========================================================================= */
-/* Initialisation                                                            */
-/* ========================================================================= */
-void sapf_init(SapfState *s, const SapfParams *p)
+/* Vdc reference of the step profile at time t */
+float sapf_vdc_ref_at(const SapfParams *p, float t)
 {
-    float Lsum, vhat[3], vd;
-    int16_t x, imax, imin;
+    int16_t i, n = p->vref_steps;
+    float t_end = 0.0f;
 
-    memset(s, 0, sizeof(*s));
-
-    s->N = (int16_t)(1.0f / (p->pll_f0 * p->Ts) + 0.5f);
-    if (s->N > SAPF_NMAX) s->N = SAPF_NMAX;
-    if (s->N < 8) s->N = 8;
-    for (x = 0; x < s->N; x++) {
-        float th = TWO_PI * (float)x / (float)s->N;
-        s->sin_tab[x] = SAPF_SIN(th);
-        s->cos_tab[x] = SAPF_COS(th);
+    if (!p->vref_profile || n < 1) return p->Vdc_ref;
+    if (n > SAPF_PROFILE_MAX) n = SAPF_PROFILE_MAX;
+    for (i = 0; i < n; i++) {
+        t_end += p->vref_dur[i];
+        if (t < t_end) return p->vref_val[i];
     }
-    s->cyc_ready = -1;
-
-    /* plant */
-    s->Vdc = p->Vdc0;
-    s->ph_grid = 0.0f;
-    grid_voltages(0.0f, p->Vs_pk, s->vs);
-    Lsum = p->Ls + p->Lf;
-    for (x = 0; x < 3; x++) vhat[x] = p->Lf * s->vs[x] / Lsum;
-    max_min3(vhat, &imax, &imin);
-    if (p->Lload <= 0.0f) {         /* pure R load: current flows from t = 0 */
-        float I = (vhat[imax] - vhat[imin]) / p->Rload;
-        s->lam[imax] = p->Ls * I;   /* lam = (Ls+Lf)*if + Ls*il with if = 0  */
-        s->lam[imin] = -p->Ls * I;
-    }
-
-    /* controller */
-    s->vdc_f   = p->lpf_start_at_vdc0 ? p->Vdc0 : 0.0f;
-    s->pi_int  = p->Im_init;
-    s->Im      = p->Im_init;
-    s->pll_th  = p->pll_theta0;
-    while (s->pll_th >= TWO_PI) s->pll_th -= TWO_PI;
-    while (s->pll_th < 0.0f)    s->pll_th += TWO_PI;
-    s->pll_f   = p->pll_f0;
-
-    /* duty of the "previous" period for ctrl_delay = 1: plain feed-forward */
-    vd = (p->Vdc0 > VDC_MIN) ? p->Vdc0 : VDC_MIN;
-    for (x = 0; x < 3; x++) {
-        s->duty_hold[x] = clampf(0.5f + s->vs[x] / vd, 0.0f, 1.0f);
-        s->duty[x] = s->duty_hold[x];
-    }
+    return p->vref_val[n - 1];
 }
 
 /* ========================================================================= */
-/* Power circuit: outputs at t_k                                             */
+/* Controller blocks                                                         */
 /* ========================================================================= */
-static void plant_measure(SapfState *s, const SapfParams *p)
+
+/* Inverter + DC link / LPF: H(s) = wc/(s + wc), exact for a step-wise input */
+SAPF_INLINE void lpf_core(SapfState *s, float a)
 {
-    float Lsum = p->Ls + p->Lf;
-    float vhat[3], I;
-    int16_t x, imax, imin;
-
-    grid_voltages(s->ph_grid, p->Vs_pk, s->vs);
-
-    /* PCC voltage without the (sub-volt) resistive drops: inductive divider */
-    for (x = 0; x < 3; x++)
-        vhat[x] = (p->Lf * s->vs[x] + p->Ls * s->u_prev[x]) / Lsum;
-
-    /* diode bridge: conducts from the highest to the lowest phase */
-    max_min3(vhat, &imax, &imin);
-    if (p->Lload > 0.0f) I = s->id;
-    else                 I = (vhat[imax] - vhat[imin]) / p->Rload;
-    s->il[0] = s->il[1] = s->il[2] = 0.0f;
-    s->il[imax] =  I;
-    s->il[imin] = -I;
-
-    for (x = 0; x < 3; x++) {
-        s->iff[x]  = (s->lam[x] - p->Ls * s->il[x]) / Lsum;
-        s->ig[x]   = s->il[x] + s->iff[x];
-        s->vpcc[x] = (p->Lf * (s->vs[x] - p->Rs * s->ig[x])
-                    + p->Ls * (s->u_prev[x] + p->Rf * s->iff[x])) / Lsum;
-    }
+    s->vdc_f += a * (s->Vdc - s->vdc_f);
+}
+void sapf_block_lpf(SapfState *s, const SapfParams *p, float dt)
+{
+    lpf_core(s, one_minus_exp(p->lpf_wc * dt));
 }
 
-/* ========================================================================= */
-/* Power circuit: advance from t_k to t_k + Ts with duty_applied             */
-/* ========================================================================= */
-static void plant_advance(SapfState *s, const SapfParams *p)
+/* Voltage Regulator: Sum (|-+), discrete PI (parallel, Forward Euler, sample
+   time dt), output limits [Im_min, Im_max], clamping anti-windup (Simulink
+   PID 1dof): the integrator input is zeroed while the output is saturated
+   and the integrator input has the same sign as the saturation excess.     */
+SAPF_INLINE void pi_core(SapfState *s, const SapfParams *p, float dt)
 {
-    float Lsum = p->Ls + p->Lf;
-    float dmean, u[3], vs1[3], dl[3], dlm, idc, ph1;
-    int16_t x;
-
-    dmean = (s->duty_applied[0] + s->duty_applied[1] + s->duty_applied[2]) * (1.0f / 3.0f);
-    for (x = 0; x < 3; x++)                       /* 3-wire: no common mode */
-        u[x] = (s->duty_applied[x] - dmean) * s->Vdc;
-
-    ph1 = s->ph_grid + p->f_grid * p->Ts;
-    if (ph1 >= 1.0f) ph1 -= 1.0f;
-    grid_voltages(ph1, p->Vs_pk, vs1);
-
-    for (x = 0; x < 3; x++)
-        dl[x] = p->Ts * (0.5f * (s->vs[x] + vs1[x]) - u[x]
-                         - p->Rs * s->il[x] - (p->Rs + p->Rf) * s->iff[x]);
-    dlm = (dl[0] + dl[1] + dl[2]) * (1.0f / 3.0f);
-    for (x = 0; x < 3; x++) dl[x] -= dlm;         /* keep sum(if) = 0 exactly */
-
-    /* DC link: current into the + rail = sum d_x * if_x (if at mid-period) */
-    idc = 0.0f;
-    for (x = 0; x < 3; x++)
-        idc += s->duty_applied[x] * (s->iff[x] + 0.5f * dl[x] / Lsum);
-    s->Vdc += p->Ts * idc / p->Cdc;
-
-    for (x = 0; x < 3; x++) {
-        s->lam[x] += dl[x];
-        s->u_prev[x] = u[x];
-    }
-
-    /* optional DC-side inductance of the rectifier load */
-    if (p->Lload > 0.0f) {
-        int16_t imax, imin;
-        float vb;
-        max_min3(s->vpcc, &imax, &imin);
-        vb = s->vpcc[imax] - s->vpcc[imin];
-        s->id += p->Ts * (vb - p->Rload * s->id) / p->Lload;
-        if (s->id < 0.0f) s->id = 0.0f;
-    }
-
-    s->ph_grid = ph1;
-}
-
-/* ========================================================================= */
-/* Controller blocks (one function per Simulink block / subsystem)           */
-/* ========================================================================= */
-
-/* Inverter + DC link / LPF: H(s) = wc/(s + wc), backward Euler */
-void sapf_block_lpf(SapfState *s, const SapfParams *p)
-{
-    float a = p->lpf_wc * p->Ts;
-    s->vdc_f += (a / (1.0f + a)) * (s->Vdc - s->vdc_f);
-}
-
-/* Voltage Regulator: Sum (|-+), discrete PI (parallel, Forward Euler),
-   output limits [Im_min, Im_max], clamping anti-windup (Simulink PID 1dof):
-   the integrator input is zeroed while the output is saturated and the
-   integrator input has the same sign as the saturation excess.            */
-void sapf_block_pi(SapfState *s, const SapfParams *p)
-{
-    float ev = p->Vdc_ref - s->vdc_f;
+    float ev = s->vdc_ref_now - s->vdc_f;
     float up = p->Kp_vdc * ev + s->pi_int;
     float excess, ie;
 
@@ -303,39 +217,47 @@ void sapf_block_pi(SapfState *s, const SapfParams *p)
     excess = up - s->Im;
     ie = p->Ki_vdc * ev;
     if ((excess > 0.0f && ie > 0.0f) || (excess < 0.0f && ie < 0.0f)) ie = 0.0f;
-    s->pi_int += p->Ts * ie;
+    s->pi_int += dt * ie;
+}
+void sapf_block_pi(SapfState *s, const SapfParams *p, float dt)
+{
+    pi_core(s, p, dt);
 }
 
-/* Sinusoidal Measurement (PLL, Three-Phase) + Unity Vector [U].
-   Synchronous-frame PLL, sine aligned (locks to va = V sin(wt), as the
-   unit vector sin(wt), sin(wt -+ 2pi/3) needs):
+/* Sinusoidal Measurement (PLL, Three-Phase) + Unity Vector [U], step dt.
+   Synchronous-frame PLL, sine aligned (locks to va = V sin(wt)):
      alpha/beta (amplitude invariant) -> err = sin(phi - theta)
      w = 2 pi F0 + gain_scale * (Kp_LF err + Ki_LF * integral(err))
-   Outputs: U[] for the angle of this sample, pll_f, pll_mag; then the
-   angle is advanced for the next sample (Forward Euler).                   */
-void sapf_block_pll(SapfState *s, const SapfParams *p, float U[3])
+   U[] belongs to the angle of this step; the angle (kept in cycles) is then
+   advanced for the next step (Forward Euler).                              */
+SAPF_INLINE void pll_core(SapfState *s, const SapfParams *p, float dt)
 {
-    float al, be, mag, sth, cth, dpu, w;
+    float al, be, mag, sth, cth, dpu, f, fmin, fmax;
 
     al  = (2.0f / 3.0f) * (s->vpcc[0] - 0.5f * s->vpcc[1] - 0.5f * s->vpcc[2]);
     be  = INV_SQRT3 * (s->vpcc[1] - s->vpcc[2]);  /* va = V sin(phi): al = V sin(phi), be = -V cos(phi) */
     mag = SAPF_SQRT(al * al + be * be);
     s->pll_mag = mag;
-    sth = SAPF_SIN(s->pll_th);
-    cth = SAPF_COS(s->pll_th);
+    sth = SAPF_SINPU(s->pll_ph);
+    cth = SAPF_COSPU(s->pll_ph);
     s->pll_err = (al * cth + be * sth) / ((mag > 1.0f) ? mag : 1.0f);
     dpu = p->pll_kp * s->pll_err + s->pll_int;              /* loop filter (PI) */
-    s->pll_int += p->pll_ki * p->Ts * s->pll_err;
-    w = TWO_PI * p->pll_f0 + p->pll_gain_scale * dpu;
-    w = clampf(w, 0.5f * TWO_PI * p->pll_f0, 1.5f * TWO_PI * p->pll_f0);
-    s->pll_f = w * (1.0f / TWO_PI);
+    s->pll_int += p->pll_ki * dt * s->pll_err;
+    f = p->pll_f0 + p->pll_gain_scale * dpu * (1.0f / TWO_PI);
+    fmin = 0.5f * p->pll_f0;
+    fmax = 1.5f * p->pll_f0;
+    s->pll_f = clampf(f, fmin, fmax);
 
-    U[0] = sth;                                  /* Unity Vector [U] */
-    U[1] = -0.5f * sth - SQRT3_2 * cth;          /* sin(th - 2pi/3)  */
-    U[2] = -0.5f * sth + SQRT3_2 * cth;          /* sin(th + 2pi/3)  */
+    s->U[0] = sth;                               /* Unity Vector [U] */
+    s->U[1] = -0.5f * sth - SQRT3_2 * cth;       /* sin(th - 2pi/3)  */
+    s->U[2] = -0.5f * sth + SQRT3_2 * cth;       /* sin(th + 2pi/3)  */
 
-    s->pll_th += w * p->Ts;
-    if (s->pll_th >= TWO_PI) s->pll_th -= TWO_PI;
+    s->pll_ph += s->pll_f * dt;
+    if (s->pll_ph >= 1.0f) s->pll_ph -= 1.0f;
+}
+void sapf_block_pll(SapfState *s, const SapfParams *p, float dt)
+{
+    pll_core(s, p, dt);
 }
 
 /* RC Control: repetitive controller, input s->ierr[], output s->vrc[]
@@ -355,8 +277,10 @@ void sapf_block_rc(SapfState *s, const SapfParams *p)
     if (L < 0) L = 0;
     if (L > N - 2) L = N - 2;
     w_idx = s->rc_w;
-    i_fb  = (int16_t)((w_idx + 1) % N);          /* D = N-1   : Delay2 output */
-    i_tap = (int16_t)((w_idx + 1 + L) % N);      /* D = N-1-l : Delay1 output */
+    i_fb  = (int16_t)(w_idx + 1);                /* D = N-1   : Delay2 output */
+    if (i_fb >= N) i_fb -= N;
+    i_tap = (int16_t)(w_idx + 1 + L);            /* D = N-1-l : Delay1 output */
+    if (i_tap >= N) i_tap -= N;
     for (x = 0; x < 3; x++) {
         float fb  = s->rc_s[i_fb][x];
         float tap = s->rc_s[i_tap][x];
@@ -382,12 +306,15 @@ void sapf_block_rc(SapfState *s, const SapfParams *p)
         }
         s->rc_s[w_idx][x] = sv;
     }
-    s->rc_w = (int16_t)((w_idx + 1) % N);
+    w_idx++;
+    if (w_idx >= N) w_idx = 0;
+    s->rc_w = w_idx;
 }
 
-/* RC Control / Sum (+ Vpcc) and PWM Generator (Three-phase, Two-level, SVM):
-   m = vref/(Vdc_f/2), min-max zero sequence (= SVM), d = (1 + m + v0)/2.  */
-void sapf_block_pwm(SapfState *s, const SapfParams *p)
+/* RC Control / Sum (+ Vpcc) and PWM Generator (Three-phase, Two-level, SVM,
+   symmetric sampling): once per carrier period the reference is sampled and
+   normalised, m = vref/(Vdc_f/2), and the min-max zero sequence is added. */
+void sapf_block_pwm_sample(SapfState *s, const SapfParams *p, float m_out[3])
 {
     float m[3], mmax, mmin, v0, half;
     int16_t x;
@@ -403,43 +330,244 @@ void sapf_block_pwm(SapfState *s, const SapfParams *p)
         if (m[x] < mmin) mmin = m[x];
     }
     v0 = -0.5f * (mmax + mmin);
+    for (x = 0; x < 3; x++) m_out[x] = m[x] + v0;
+    if (mmax + v0 > 1.0f || mmin + v0 < -1.0f) s->n_duty_sat++;
+}
+
+/* PWM Generator gates for base step j of the carrier period (t = t_k + j h).
+   Carrier: triangle, +1 at t_k, -1 at t_k + Ts/2 (the reference is sampled
+   in the middle of the off-time); the upper switch is on while m > carrier.
+   pwm_exact = 0: carrier and comparison evaluated once per base step, like
+                  a discrete PWM Generator with sample time h;
+   pwm_exact = 1: on-fraction of the step from the exact crossing instants. */
+SAPF_INLINE void pwm_gates_core(SapfState *s, int16_t exact, float tau, float dtau, float idtau)
+{
+    int16_t x;
+    if (!exact) {
+        float c = (tau <= 0.5f) ? 1.0f - 4.0f * tau : -3.0f + 4.0f * tau;
+        for (x = 0; x < 3; x++) {
+            s->gate[x] = (s->m[x] > c) ? 1 : 0;
+            s->gfrac[x] = (float)s->gate[x];
+        }
+    } else {
+        float t1 = tau + dtau;
+        for (x = 0; x < 3; x++) {
+            float mm = clampf(s->m[x], -1.0f, 1.0f);
+            float on0 = 0.25f * (1.0f - mm), on1 = 1.0f - on0;
+            float a = (tau > on0) ? tau : on0;
+            float b = (t1 < on1) ? t1 : on1;
+            float fr = (b > a) ? (b - a) * idtau : 0.0f;
+            s->gfrac[x] = fr;
+            s->gate[x] = (fr > 0.5f) ? 1 : 0;
+        }
+    }
+}
+void sapf_block_pwm_gates(SapfState *s, const SapfParams *p, int16_t j)
+{
+    float dtau = p->h / p->Ts;
+    pwm_gates_core(s, p->pwm_exact, (float)j * dtau, dtau, p->Ts / p->h);
+}
+
+/* ========================================================================= */
+/* Power circuit                                                             */
+/* ========================================================================= */
+
+/* outputs at the present base step (from the states) */
+SAPF_INLINE void plant_outputs(SapfState *s, const SapfParams *p, float sn, float cs,
+                               float kLf, float kLs, float iLsum, float iR)
+{
+    float vplus, vminus, I;
+    int16_t x, third;
+
+    s->vs[0] = p->Vs_pk * sn;
+    s->vs[1] = p->Vs_pk * (-0.5f * sn - SQRT3_2 * cs);
+    s->vs[2] = -s->vs[0] - s->vs[1];
+
+    /* PCC voltage without the rectifier di/dt term: inductive divider between
+       the grid and the inverter (resistive drops from the previous step) */
+    for (x = 0; x < 3; x++)
+        s->vhat[x] = kLf * (s->vs[x] - p->Rs * s->ig[x]) + kLs * (s->u[x] + p->Rf * s->iff[x]);
+
+    /* rectifier: the free phase starts a commutation when it passes the
+       phase on the + rail (or on the - rail) */
+    third = (int16_t)(3 - s->bp - s->bm);
+    if (s->com == 0) {
+        if (s->vhat[third] > s->vhat[s->bp])      { s->com = 1;  s->qc = third; s->cc = 0.0f; }
+        else if (s->vhat[third] < s->vhat[s->bm]) { s->com = -1; s->qc = third; s->cc = 0.0f; }
+    }
+    vplus  = (s->com == 1)  ? 0.5f * (s->vhat[s->bp] + s->vhat[s->qc]) : s->vhat[s->bp];
+    vminus = (s->com == -1) ? 0.5f * (s->vhat[s->bm] + s->vhat[s->qc]) : s->vhat[s->bm];
+    if (p->Lload > 0.0f)        I = s->id;
+    else                        I = (vplus - vminus) * iR;
+    if (I < 0.0f) I = 0.0f;
+
+    if (s->com != 0 && s->cc >= I) {         /* commutation finished */
+        if (s->com == 1) s->bp = s->qc; else s->bm = s->qc;
+        s->com = 0;
+        s->cc = 0.0f;
+        vplus = s->vhat[s->bp];
+        vminus = s->vhat[s->bm];
+        if (p->Lload <= 0.0f) I = (vplus - vminus) * iR;
+        if (I < 0.0f) I = 0.0f;
+    }
+    s->idc = I;
+
+    s->il[0] = s->il[1] = s->il[2] = 0.0f;
+    for (x = 0; x < 3; x++) s->vpcc[x] = s->vhat[x];
+    if (s->com == 1) {
+        s->il[s->bp] = I - s->cc;
+        s->il[s->qc] = s->cc;
+        s->il[s->bm] = -I;
+        s->vpcc[s->bp] = s->vpcc[s->qc] = vplus;
+    } else if (s->com == -1) {
+        s->il[s->bp] = I;
+        s->il[s->bm] = -(I - s->cc);
+        s->il[s->qc] = -s->cc;
+        s->vpcc[s->bm] = s->vpcc[s->qc] = vminus;
+    } else {
+        s->il[s->bp] = I;
+        s->il[s->bm] = -I;
+    }
+
     for (x = 0; x < 3; x++) {
-        float d = 0.5f * (1.0f + m[x] + v0);
-        if (d < 0.0f || d > 1.0f) s->n_duty_sat++;
-        s->duty[x] = clampf(d, 0.0f, 1.0f);
+        s->iff[x] = (s->lam[x] - p->Ls * s->il[x]) * iLsum;
+        s->ig[x]  = s->il[x] + s->iff[x];
     }
 }
 
-/* The whole "Controller" subsystem for one sample */
-static void controller_step(SapfState *s, const SapfParams *p)
+/* advance the states from t_n to t_n + h with the gates of this step */
+SAPF_INLINE void plant_advance(SapfState *s, const SapfParams *p, float sn, float cs,
+                               float iLsum, float k2L, float hC, float wvh, float dph)
 {
-    float U[3];
+    const float h = p->h;
+    float gm, u[3], dl[3], dlm, idc, d0, d1, vmid[3];
     int16_t x;
-    uint32_t k_en;
 
-    sapf_block_lpf(s, p);
-    sapf_block_pi(s, p);
-    sapf_block_pll(s, p, U);
+    gm = (s->gfrac[0] + s->gfrac[1] + s->gfrac[2]) * ONE_THIRD;
+    for (x = 0; x < 3; x++)                       /* 3-wire: no common mode */
+        u[x] = (s->gfrac[x] - gm) * s->Vdc;
 
-    /* Reference Generator: I* = Im*U, Sum4..6: I* - Iabc;
-       RC Control / Step1 x error (0 before rc_enable_time) */
-    k_en = (uint32_t)(p->rc_enable_time / p->Ts + 0.5f);
-    s->rc_on = (s->k >= k_en) ? 1 : 0;
+    /* source voltage in the middle of the step */
+    d0 = wvh * cs;
+    d1 = wvh * (-0.5f * cs + SQRT3_2 * sn);
+    vmid[0] = s->vs[0] + d0;
+    vmid[1] = s->vs[1] + d1;
+    vmid[2] = s->vs[2] - d0 - d1;
+
+    for (x = 0; x < 3; x++)
+        dl[x] = h * (vmid[x] - u[x] - p->Rs * s->il[x] - (p->Rs + p->Rf) * s->iff[x]);
+    dlm = (dl[0] + dl[1] + dl[2]) * ONE_THIRD;
+    for (x = 0; x < 3; x++) dl[x] -= dlm;         /* keep sum(if) = 0 exactly */
+
+    /* DC link: current into the + rail = sum g_x * if_x (if at mid-step) */
+    idc = 0.0f;
+    for (x = 0; x < 3; x++)
+        idc += s->gfrac[x] * (s->iff[x] + 0.5f * dl[x] * iLsum);
+    s->Vdc += hC * idc;
+
     for (x = 0; x < 3; x++) {
-        s->istar[x] = s->Im * U[x];
-        s->ierr[x]  = s->rc_on ? (s->istar[x] - s->ig[x]) : 0.0f;
+        s->lam[x] += dl[x];
+        s->u[x] = u[x];
     }
 
-    sapf_block_rc(s, p);
-    sapf_block_pwm(s, p);
+    /* rectifier commutation current */
+    if (s->com == 1) {
+        s->cc += k2L * (s->vhat[s->qc] - s->vhat[s->bp]);
+        if (s->cc < 0.0f) { s->cc = 0.0f; s->com = 0; }
+    } else if (s->com == -1) {
+        s->cc += k2L * (s->vhat[s->bm] - s->vhat[s->qc]);
+        if (s->cc < 0.0f) { s->cc = 0.0f; s->com = 0; }
+    }
 
-    if (p->ctrl_delay) {                 /* real DSP: new duty from the next period */
-        for (x = 0; x < 3; x++) {
-            s->duty_applied[x] = s->duty_hold[x];
-            s->duty_hold[x] = s->duty[x];
-        }
-    } else {                             /* Simulink timing: same period           */
-        for (x = 0; x < 3; x++) s->duty_applied[x] = s->duty[x];
+    /* optional DC-side inductance of the rectifier load */
+    if (p->Lload > 0.0f) {
+        float vp = s->vpcc[s->bp];               /* rail voltages (also during */
+        float vn = s->vpcc[s->bm];               /* a commutation)             */
+        s->id += h * (vp - vn - p->Rload * s->id) / p->Lload;
+        if (s->id < 0.0f) s->id = 0.0f;
+    }
+
+    /* grid phase = phase at the start of the cycle + (steps since) * dph:
+       no accumulated rounding, exactly 4000 steps per 50 Hz cycle */
+    if (dph != s->ph_dph) {                      /* f_grid changed: rebase */
+        s->ph_r = s->ph_grid;
+        s->ph_m = 0;
+        s->ph_dph = dph;
+    }
+    s->ph_m++;
+    s->ph_grid = s->ph_r + (float)s->ph_m * dph;
+    s->wrapped = 0;
+    if (s->ph_grid >= 1.0f) {
+        s->ph_grid -= 1.0f;
+        s->ph_r = s->ph_grid;
+        s->ph_m = 0;
+        s->wrapped = 1;
+    }
+}
+
+/* ========================================================================= */
+/* Initialisation                                                            */
+/* ========================================================================= */
+void sapf_init(SapfState *s, const SapfParams *p)
+{
+    float Lsum, kLf, vd, mm[3], mmax, mmin, v0;
+    int16_t x;
+
+    memset(s, 0, sizeof(*s));
+
+    s->N = (int16_t)(1.0f / (p->pll_f0 * p->Ts) + 0.5f);
+    if (s->N > SAPF_NMAX) s->N = SAPF_NMAX;
+    if (s->N < 8) s->N = 8;
+    s->nsub = (int16_t)(p->Ts / p->h + 0.5f);
+    if (s->nsub > SAPF_SUBMAX) s->nsub = SAPF_SUBMAX;
+    if (s->nsub < 1) s->nsub = 1;
+    for (x = 0; x < s->N; x++) {
+        float ph = (float)x / (float)s->N;
+        s->sin_tab[x] = SAPF_SINPU(ph);
+        s->cos_tab[x] = SAPF_COSPU(ph);
+    }
+    s->cyc_ready = -1;
+
+    /* power circuit at t = 0: filter current 0, rectifier conducting */
+    s->Vdc = p->Vdc0;
+    s->ph_grid = 0.0f;
+    s->ph_r = 0.0f;
+    s->ph_m = 0;
+    s->ph_dph = p->f_grid * p->h;
+    s->vs[0] = 0.0f;
+    s->vs[1] = -SQRT3_2 * p->Vs_pk;
+    s->vs[2] =  SQRT3_2 * p->Vs_pk;
+    Lsum = p->Ls + p->Lf;
+    kLf = p->Lf / Lsum;
+    for (x = 0; x < 3; x++) s->vhat[x] = kLf * s->vs[x];
+    s->bp = 2;                                     /* vc is the highest at t = 0 */
+    s->bm = 1;                                     /* vb is the lowest           */
+    if (p->Lload <= 0.0f && p->Rload > 0.0f) {
+        float I = (s->vhat[2] - s->vhat[1]) / p->Rload;
+        s->lam[2] =  p->Ls * I;                    /* lam = (Ls+Lf)*if + Ls*il   */
+        s->lam[1] = -p->Ls * I;
+    }
+
+    /* controller */
+    s->vdc_ref_now = sapf_vdc_ref_at(p, 0.0f);
+    s->vdc_f   = p->lpf_start_at_vdc0 ? p->Vdc0 : 0.0f;
+    s->pi_int  = p->Im_init;
+    s->Im      = p->Im_init;
+    s->pll_ph  = p->pll_theta0 * (1.0f / TWO_PI);
+    while (s->pll_ph >= 1.0f) s->pll_ph -= 1.0f;
+    while (s->pll_ph < 0.0f)  s->pll_ph += 1.0f;
+    s->pll_th  = TWO_PI * s->pll_ph;
+    s->pll_f   = p->pll_f0;
+
+    /* modulation of the "previous" period (ctrl_delay = 1): plain feed-forward */
+    vd = 0.5f * ((p->Vdc0 > VDC_MIN) ? p->Vdc0 : VDC_MIN);
+    for (x = 0; x < 3; x++) mm[x] = s->vs[x] / vd;
+    mmax = mm[0]; mmin = mm[0];
+    for (x = 1; x < 3; x++) { if (mm[x] > mmax) mmax = mm[x]; if (mm[x] < mmin) mmin = mm[x]; }
+    v0 = -0.5f * (mmax + mmin);
+    for (x = 0; x < 3; x++) {
+        s->m_hold[x] = mm[x] + v0;
+        s->m[x] = s->m_hold[x];
     }
 }
 
@@ -450,11 +578,11 @@ static void meter_store(SapfState *s)              /* ISR part: copy samples */
 {
     int16_t n = s->cyc_n, b = s->cyc_fill;
 
-    s->cyc_buf[b][0][n] = s->ig[0];
-    s->cyc_buf[b][1][n] = s->ig[1];
-    s->cyc_buf[b][2][n] = s->ig[2];
-    s->cyc_buf[b][3][n] = s->il[0];
-    s->cyc_buf[b][4][n] = s->vpcc[0];
+    s->cyc_buf[b][0][n] = s->smp_ig[0];
+    s->cyc_buf[b][1][n] = s->smp_ig[1];
+    s->cyc_buf[b][2][n] = s->smp_ig[2];
+    s->cyc_buf[b][3][n] = s->smp_il[0];
+    s->cyc_buf[b][4][n] = s->smp_vpcc[0];
     if (++s->cyc_n >= s->N) {
         s->cyc_n = 0;
         if (s->cyc_ready < 0) {          /* previous cycle analysed: hand over */
@@ -504,24 +632,178 @@ void sapf_meter_update(SapfState *s)
     s->ig1_pk    = res[0][2];
     {
         const float *v = s->cyc_buf[b][4], *i = s->cyc_buf[b][0];
-        float p = 0.0f, v2 = 0.0f, den;
-        for (n = 0; n < N; n++) { p += v[n] * i[n]; v2 += v[n] * v[n]; }
+        float pw = 0.0f, v2 = 0.0f, den;
+        for (n = 0; n < N; n++) { pw += v[n] * i[n]; v2 += v[n] * v[n]; }
         den = SAPF_SQRT(v2 * invN) * res[0][1];
-        s->pf_grid = (den > 1e-3f) ? p * invN / den : 0.0f;
+        s->pf_grid = (den > 1e-3f) ? pw * invN / den : 0.0f;
     }
     s->cycles++;
     s->cyc_ready = -1;
 }
 
 /* ========================================================================= */
-/* One sample: measure -> control -> meter -> advance the power circuit      */
+/* Scope and trend buffers                                                   */
 /* ========================================================================= */
-void sapf_step(SapfState *s, const SapfParams *p)
+void sapf_scope_reset(SapfScope *sc)
 {
-    plant_measure(s, p);
-    controller_step(s, p);
-    meter_store(s);
-    plant_advance(s, p);
+    int16_t c;
+    uint16_t n;
+    for (c = 0; c < SAPF_SCOPE_CH; c++)
+        if (sc->ch[c]) for (n = 0; n < SAPF_SCOPE_N; n++) sc->ch[c][n] = 0.0f;
+    sc->run = 0;
+    sc->dcnt = 0;
+    sc->n = 0;
+    sc->captures = 0;
+}
+
+SAPF_INLINE void scope_sample(SapfScope *sc, const SapfState *s, float t_now)
+{
+    if (!sc->run) {
+        if ((s->wrapped || s->nb == 0) && (!sc->single || sc->arm)) {
+            sc->run = 1;
+            sc->n = 0;
+            sc->dcnt = 0;
+            sc->arm = 0;
+            sc->t_start = t_now;
+        }
+    }
+    if (sc->run) {
+        if (sc->dcnt == 0) {
+            uint16_t n = sc->n;
+            sc->ch[0][n]  = s->vpcc[0]; sc->ch[1][n]  = s->vpcc[1]; sc->ch[2][n]  = s->vpcc[2];
+            sc->ch[3][n]  = s->ig[0];   sc->ch[4][n]  = s->ig[1];   sc->ch[5][n]  = s->ig[2];
+            sc->ch[6][n]  = s->il[0];   sc->ch[7][n]  = s->il[1];   sc->ch[8][n]  = s->il[2];
+            sc->ch[9][n]  = s->iff[0];  sc->ch[10][n] = s->iff[1];  sc->ch[11][n] = s->iff[2];
+            if (++sc->n >= SAPF_SCOPE_N) { sc->run = 0; sc->captures++; }
+        }
+        if (++sc->dcnt >= ((sc->dec > 0) ? sc->dec : 1)) sc->dcnt = 0;
+    }
+}
+
+void sapf_trend_reset(SapfTrend *tr)
+{
+    uint16_t n;
+    for (n = 0; n < SAPF_TREND_N; n++)
+        tr->vdc[n] = tr->vref[n] = tr->im[n] = tr->thd[n] = 0.0f;
+    tr->n = 0;
+    tr->div = 0;
+    tr->fw = tr->fr = 0;
+}
+
+void sapf_trend_sample(SapfTrend *tr, const SapfState *s)      /* every Ts */
+{
+    if (tr->div == 0) {
+        uint16_t w = tr->fw, nw = (uint16_t)((w + 1) % SAPF_TREND_FIFO);
+        if (nw != tr->fr) {                       /* drop the point if full */
+            tr->fifo[w][0] = s->smp_Vdc;
+            tr->fifo[w][1] = s->vdc_ref_now;
+            tr->fifo[w][2] = s->Im;
+            tr->fifo[w][3] = s->thd_ig[0];
+            tr->fw = nw;
+        }
+    }
+    if (++tr->div >= SAPF_TREND_DEC) tr->div = 0;
+}
+
+void sapf_trend_update(SapfTrend *tr)                          /* background */
+{
+    while (tr->fr != tr->fw) {
+        const float *f = tr->fifo[tr->fr];
+        if (tr->n < SAPF_TREND_N) {
+            uint16_t n = tr->n;
+            tr->vdc[n] = f[0]; tr->vref[n] = f[1]; tr->im[n] = f[2]; tr->thd[n] = f[3];
+            tr->n++;
+        } else if (tr->roll) {
+            const uint16_t L = SAPF_TREND_N - 1;
+            memmove(tr->vdc,  tr->vdc + 1,  L * sizeof(float));
+            memmove(tr->vref, tr->vref + 1, L * sizeof(float));
+            memmove(tr->im,   tr->im + 1,   L * sizeof(float));
+            memmove(tr->thd,  tr->thd + 1,  L * sizeof(float));
+            tr->vdc[L] = f[0]; tr->vref[L] = f[1]; tr->im[L] = f[2]; tr->thd[L] = f[3];
+        }
+        tr->fr = (uint16_t)((tr->fr + 1) % SAPF_TREND_FIFO);
+    }
+}
+
+/* ========================================================================= */
+/* One RC step = nsub base steps                                             */
+/* ========================================================================= */
+void sapf_step(SapfState *s, const SapfParams *p, SapfScope *sc)
+{
+    const float h = p->h;
+    const int16_t nsub = s->nsub;
+    const float Lsum = p->Ls + p->Lf;
+    const float iLsum = 1.0f / Lsum;
+    const float kLf = p->Lf * iLsum, kLs = p->Ls * iLsum;
+    const float Leq = p->Ls * p->Lf * iLsum;
+    const float k2L = h / (2.0f * Leq);
+    const float a_lpf = one_minus_exp(p->lpf_wc * (p->ctrl_at_h ? h : p->Ts));
+    const float hC = h / p->Cdc;
+    const float iR = (p->Rload > 0.0f) ? 1.0f / p->Rload : 0.0f;
+    const float dph = p->f_grid * h;
+    const float wvh = 0.5f * h * TWO_PI * p->f_grid * p->Vs_pk;
+    const float dtau = h / p->Ts;
+    const float idtau = p->Ts / h;
+    const uint32_t k_en = (uint32_t)(p->rc_enable_time / p->Ts + 0.5f);
+    int16_t j, x;
+
+    s->vdc_ref_now = sapf_vdc_ref_at(p, s->t);
+
+    for (j = 0; j < nsub; j++) {
+        float sn = SAPF_SINPU(s->ph_grid), cs = SAPF_COSPU(s->ph_grid);
+
+        plant_outputs(s, p, sn, cs, kLf, kLs, iLsum, iR);
+
+        if (p->ctrl_at_h) {              /* SLX: these blocks run every h */
+            lpf_core(s, a_lpf);
+            pi_core(s, p, h);
+            pll_core(s, p, h);
+        }
+
+        if (j == 0) {
+            float mnew[3];
+            if (!p->ctrl_at_h) {         /* DSP: once per carrier period, on
+                                            the same samples as the RC      */
+                lpf_core(s, a_lpf);
+                pi_core(s, p, p->Ts);
+                pll_core(s, p, p->Ts);
+            }
+            /* sample for the RC, the meter and the logs (carrier peak) */
+            for (x = 0; x < 3; x++) {
+                s->smp_vpcc[x] = s->vpcc[x];
+                s->smp_ig[x]   = s->ig[x];
+                s->smp_il[x]   = s->il[x];
+                s->smp_iff[x]  = s->iff[x];
+            }
+            s->smp_Vdc = s->Vdc;
+
+            /* Reference Generator: I* = Im*U, I* - Iabc, Step1 */
+            s->rc_on = (s->k >= k_en) ? 1 : 0;
+            for (x = 0; x < 3; x++) {
+                s->istar[x] = s->Im * s->U[x];
+                s->ierr[x]  = s->rc_on ? (s->istar[x] - s->ig[x]) : 0.0f;
+            }
+            sapf_block_rc(s, p);
+            sapf_block_pwm_sample(s, p, mnew);
+            for (x = 0; x < 3; x++) {
+                if (p->ctrl_delay) { s->m[x] = s->m_hold[x]; s->m_hold[x] = mnew[x]; }
+                else               { s->m[x] = mnew[x]; }
+                s->duty[x] = clampf(0.5f * (1.0f + s->m[x]), 0.0f, 1.0f);
+            }
+            meter_store(s);
+        }
+
+        if (sc) {
+            scope_sample(sc, s, s->t + (float)j * h);
+            if (sc->hook) sc->hook(s, sc->ctx);
+        }
+
+        pwm_gates_core(s, p->pwm_exact, (float)j * dtau, dtau, idtau);
+        plant_advance(s, p, sn, cs, iLsum, k2L, hC, wvh, dph);
+        s->nb++;
+    }
+
+    s->pll_th = TWO_PI * s->pll_ph;
     s->k++;
     s->t = (float)s->k * p->Ts;
 }

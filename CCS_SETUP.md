@@ -7,14 +7,14 @@ Nothing is computed on your PC.
 
 ## 1. Point the project at your C2000Ware
 
-Open `GCI_PIL_F28379D.projectspec` in a text editor and edit this line so it
-matches your install (the folder that contains `device_support`):
+`GCI_PIL_F28379D.projectspec` points at your C2000Ware 6.00 install (the folder
+that contains `device_support`):
 
 ```xml
-<pathVariable name="C2000WARE_ROOT" path="C:/ti/c2000/C2000Ware_5_04_00_00" scope="project" />
+<pathVariable name="C2000WARE_ROOT" path="C:\ti\c2000\C2000Ware_6_00_00_00" scope="project" />
 ```
 
-Use forward slashes `/`.
+Change it only if C2000Ware is installed somewhere else.
 
 ## 2. Import into CCS
 

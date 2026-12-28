@@ -2,7 +2,9 @@
  * Linker command file for the PLL-RC SAPF project, CPU1, program in RAM
  * (loaded by the debugger, like the GCI project).
  * Based on TI's 2837xD_RAM_lnk_cpu1.cmd; GS RAM is joined into two large
- * blocks for the simulation state and the CCS graph buffers.
+ * blocks: GS0-3 for the simulation state, GS4-15 for the CCS graph buffers
+ * (the last 8 words of GS15 stay free, TI errata "prefetching beyond valid
+ * memory").
  */
 MEMORY
 {
@@ -18,9 +20,8 @@ PAGE 1 :    /* data */
    RAMM1        : origin = 0x000400, length = 0x0003F8
    RAMLS5       : origin = 0x00A800, length = 0x000800
    RAMD1        : origin = 0x00B800, length = 0x000800
-   RAMGS0_3     : origin = 0x00C000, length = 0x004000   /* SapfState (~9k words)    */
-   RAMGS4_7     : origin = 0x010000, length = 0x004000   /* graph buffers (~8k words) */
-   RAMGS8_15    : origin = 0x014000, length = 0x007FF8   /* free */
+   RAMGS0_3     : origin = 0x00C000, length = 0x004000   /* SapfState + trend FIFO (~10k words) */
+   RAMGS4_15    : origin = 0x010000, length = 0x00BFF8   /* CCS graph buffers (40k words)       */
    CPU2TOCPU1RAM: origin = 0x03F800, length = 0x000400
    CPU1TOCPU2RAM: origin = 0x03FC00, length = 0x000400
 }
@@ -49,7 +50,7 @@ SECTIONS
 #endif
 
    sapf_state       : > RAMGS0_3,   PAGE = 1
-   sapf_logs        : > RAMGS4_7,   PAGE = 1
+   sapf_logs        : > RAMGS4_15,  PAGE = 1     /* 12 x 1000 + 4 x 2000 floats */
 
 #ifdef __TI_COMPILER_VERSION__
    #if __TI_COMPILER_VERSION__ >= 15009000

@@ -61,31 +61,43 @@ for ph in 'abc':
     y = lfilter(num_m, den_m, r['e_' + ph].astype(float))
     report(f'phase {ph}: output vs transfer function', np.max(np.abs(y - r['v_' + ph])) / np.max(np.abs(y)), 1e-5, ' (rel)')
 
-print('LPF + Voltage Regulator PI (Kp=5, Ki=10, limits 0..30, clamping)')
-r = np.genfromtxt(f'{d}/blk_pi.csv', delimiter=',', names=True)
-Ts, wc = 1e-4, 100 * math.pi
-a = wc * Ts / (1 + wc * Ts)
-yf, xi = 0.0, 0.0
-Im_ref, yf_ref = [], []
-for v, yf_c in zip(r['Vdc'], r['vdc_f']):
-    yf += a * (v - yf)
-    e = 900.0 - yf_c            # PI checked on the C filter output (float32 LPF rounding is checked above)
-    u = 5.0 * e + xi
-    Im = min(max(u, 0.0), 30.0)
-    ui = 10.0 * e
-    if (u - Im) * ui > 0:          # clamping: saturated and pushing further
-        ui = 0.0
-    xi += Ts * ui
-    Im_ref.append(Im); yf_ref.append(yf)
-report('LPF output vs backward-Euler wc/(s+wc)', np.max(np.abs(np.array(yf_ref) - r['vdc_f'])), 0.05, ' V')
-report('PI output Im vs Simulink PID (Forward Euler, clamping)', np.max(np.abs(np.array(Im_ref) - r['Im'])), 1e-3, ' A')
-sat_hi = np.mean(r['Im'][100:2900] == 30.0); sat_lo = np.mean(r['Im'][7000:8000] == 0.0)
-report('PI saturates at 30 A while Vdc is low', 1 - sat_hi, 0.0)
-report('PI saturates at 0 A while Vdc is high', 1 - sat_lo, 0.0)
-# continuous LPF check: step response time constant
-print('  info: LPF at 1e-4 s vs continuous filter: one-sample difference', f"{abs(a - (1 - math.exp(-wc * Ts))):.2e}")
+for fname, dt, label in (('blk_pi_ts.csv', 1e-4, 'every Ts = 100 us (DSP / tuned preset)'),
+                          ('blk_pi_h.csv', 5e-6, 'every h = 5 us (SLX preset)')):
+    print(f'LPF + Voltage Regulator PI (Kp=5, Ki=10, limits 0..30, clamping), {label}')
+    r = np.genfromtxt(f'{d}/{fname}', delimiter=',', names=True)
+    dec = int(round(1e-4 / dt))
+    wc = 100 * math.pi
+    a = 1.0 - math.exp(-wc * dt)                 # exact discretisation of wc/(s+wc)
+    yf, xi = 0.0, 0.0
+    Im_ref, yf_ref = [], []
+    vdc = np.repeat(r['Vdc'], dec)               # the input was constant between rows only at dec=1;
+    K = len(r['Vdc']) * dec                      # rebuild the exact input sequence instead
+    tt = np.arange(K) * dt
+    vin = np.where(tt < 0.3, 700.0, np.where(tt < 0.8, 700.0 + 600.0 * (tt - 0.3), 900.0 + 8.0 * np.sin(2 * math.pi * 3.0 * tt)))
+    vin = vin.astype(np.float32).astype(float)
+    for k, v in enumerate(vin):
+        yf += a * (v - yf)
+        e = 900.0 - yf
+        u = 5.0 * e + xi
+        Im = min(max(u, 0.0), 30.0)
+        ui = 10.0 * e
+        if (u - Im) * ui > 0:                    # clamping: saturated and pushing further
+            ui = 0.0
+        xi += dt * ui
+        if k % dec == 0:
+            Im_ref.append(Im); yf_ref.append(yf)
+    Im_ref, yf_ref = np.array(Im_ref), np.array(yf_ref)
+    report('LPF output vs exact discretisation of 100*pi/(s+100*pi)', np.max(np.abs(yf_ref - r['vdc_f'])), 0.05, ' V')
+    # float32: with a = 1-exp(-wc*dt) tiny (0.0016 at 5 us), updates a*(u-y) below half an ulp
+    # of y (~900 V) are rounded away, so the filter output can sit up to ~0.02 V off and the
+    # PI (Kp = 5) up to ~0.1 A off. At 100 us the same limit is 0.001 V.
+    tol = 0.02 if dt > 5e-5 else 0.15
+    report('PI output Im vs Simulink PID (Forward Euler, clamping)', np.max(np.abs(Im_ref - r['Im'])), tol, ' A')
+    sat_hi = np.mean(r['Im'][100:2900] == 30.0); sat_lo = np.mean(r['Im'][7000:8000] == 0.0)
+    report('PI saturates at 30 A while Vdc is low', 1 - sat_hi, 0.0)
+    report('PI saturates at 0 A while Vdc is high', 1 - sat_lo, 0.0)
 
-print('PLL (sine aligned, Kp_LF=0.2, Ki_LF=0.8, per-unit loop filter)')
+print('PLL (sine aligned, Kp_LF=0.2, Ki_LF=0.8, per-unit loop filter, every 100 us)')
 r = np.genfromtxt(f'{d}/blk_pll.csv', delimiter=',', names=True)
 va = r['va'] / 311.0
 ua = r['U_a']
@@ -100,17 +112,23 @@ above = np.where((np.abs(ua - va) > 0.05) & (t < 1.5))[0]
 t_lock = t[above[-1] + 1] if len(above) else 0.0
 print(f'  info: |U_a - v_a/311| stays below 0.05 from t = {t_lock:.3f} s (initial phase error 0.7 rad)')
 
-print('PWM Generator (SVM, two-level)')
+print('PWM Generator (SVM, two-level, symmetric)')
 r = np.genfromtxt(f'{d}/blk_pwm.csv', delimiter=',', names=True)
 v = np.column_stack([r['va'], r['vb'], r['vc']])
-dd = np.column_stack([r['da'], r['db'], r['dc']])
+m = np.column_stack([r['ma'], r['mb'], r['mc']])
+dd = np.clip(0.5 * (1 + m), 0, 1)
 vdc = r['vdc']
 vll = np.column_stack([v[:, 0] - v[:, 1], v[:, 1] - v[:, 2]])
 lin = np.max(np.abs(np.column_stack([vll, v[:, 2] - v[:, 0]])), axis=1) < 0.999 * vdc
 dll = np.column_stack([dd[:, 0] - dd[:, 1], dd[:, 1] - dd[:, 2]]) * vdc[:, None]
 report('line-line average voltage = reference (linear range)', np.max(np.abs(dll[lin] - vll[lin])), 0.02, ' V')
-report('min-max zero sequence: max(d) + min(d) = 1 (linear range)', np.max(np.abs(dd.max(1) + dd.min(1) - 1)[lin]), 1e-5)
-report('duty limited to [0, 1] when over-modulated', max(0, -dd.min(), dd.max() - 1), 0.0)
+report('min-max zero sequence: max(m) + min(m) = 0 (linear range)', np.max(np.abs(m.max(1) + m.min(1))[lin]), 1e-5)
+fe = np.column_stack([r['fe_a'], r['fe_b'], r['fe_c']])
+report('exact gates: on-time / period = duty', np.max(np.abs(fe - dd)), 1e-5)
+nq = np.column_stack([r['nq_a'], r['nq_b'], r['nq_c']]) / 20.0
+report('5 us gates (SLX): on-time within one 10 % step of the duty', np.max(np.abs(nq - dd)), 0.1 + 1e-6)
+sym = np.column_stack([r['sym_a'], r['sym_b'], r['sym_c']])
+report('5 us gates (SLX): pulse centred in the carrier period', 1 - np.min(sym), 0.0)
 print(f'  info: {np.sum(~lin)} of {len(lin)} samples were outside the linear range')
 
 print('\nALL BLOCK TESTS PASSED' if ok else '\nSOME BLOCK TESTS FAILED')
