@@ -218,7 +218,7 @@ All of them are made by `pc_sim/make_figures.py` from the same C code that runs 
 **Report chapter 6, SLX preset (compare with your Fig. 6.6, 6.7 and 6.8):**
 
 - `slx_fig6_6_waveforms_0-0.375s.png`: V_grid, I grid, Vload, Iload, Vf, If. I grid peaks at about 300 A in phase b, as in Fig. 6.6.
-- `slx_fig6_7_Im_and_error.png`: Im and V\*dc − Vdc.
+- `slx_fig6_7_Im_and_error.png`: Im and V\*dc − Vdc (Vdc after the LPF, as in your "VdcRef − Vdc" scope).
 - `slx_fig6_8_Vdc.png`
 - `slx_error_currents_0-0.375s.png`, `slx_waveforms_two_cycles_at_1.9s.png`, `slx_switching_ripple_1ms.png`
 
