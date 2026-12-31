@@ -17,7 +17,7 @@
  * board alone shows the whole system. The duty cycles are also sent to
  * ePWM1..3 (GPIO0..5) and two currents to DAC A/B, for an oscilloscope.
  *
- * In CCS see README.md section 1 for the full list. In short:
+ * In CCS see README.md (repository root) for the full list. In short:
  *   Expressions: sapf.Vdc sapf.vdc_ref_now sapf.Im sapf.thd_ig[0] sapf.pf_grid
  *                isr_us isr_us_max preset restart pause sapf_p.Vdc_ref ...
  *   Graphs:      scope_ig_a/_b/_c, scope_if_*, scope_il_*, scope_vpcc_*

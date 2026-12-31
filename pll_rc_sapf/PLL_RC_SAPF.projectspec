@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  CCS project spec: PLL + repetitive-control SAPF (PLL_RC.slx) on the LAUNCHXL-F28379D.
+  CCS project spec: processor-in-the-loop implementation of a repetitive-control
+  shunt active power filter on the LAUNCHXL-F28379D (TMS320F28379D, CPU1, RAM).
 
   C2000WARE_ROOT below is your C2000Ware 6.00 folder (the folder that contains
-  "device_support"). Change it if C2000Ware is installed somewhere else.
+  "device_support"). Change it if C2000Ware is installed somewhere else; only
+  the device header include folders are taken from it.
 
   Import in CCS:  File > Import Projects (CCS 20+)  or
                   Project > Import CCS Projects... (CCS 12 and older)
-  and select this file.
-
-  The TI device-support files are shared with the first project (../src).
+  and select this file. See ../README.md.
 -->
 <projectSpec>
   <project
@@ -26,23 +26,25 @@
         compilerBuildOptions="--opt_level=2 --fp_mode=relaxed -I${C2000WARE_ROOT}/device_support/f2837xd/headers/include -I${C2000WARE_ROOT}/device_support/f2837xd/common/include -v28 -ml -mt --cla_support=cla1 --float_support=fpu32 --tmu_support=tmu0 --vcu_support=vcu2 --define=CPU1 --define=_LAUNCHXL_F28379D --diag_warning=225 --diag_suppress=10063 --display_error_number"
         linkerBuildOptions="--entry_point code_start --stack_size=0x300 --heap_size=0x100" />
 
-    <!-- this project (linked: edits in CCS change the files in the repository) -->
+    <!-- PIL implementation code (linked: edits in CCS change the files in the repository) -->
     <file action="link" path="main.c"                                targetDirectory="" />
     <file action="link" path="sapf_rc.c"                             targetDirectory="" />
     <file action="link" path="sapf_rc.h"                             targetDirectory="" />
     <file action="link" path="2837xD_RAM_lnk_cpu1_sapf.cmd"          targetDirectory="" />
 
-    <!-- TI device support, shared with the GCI project -->
-    <file action="link" path="../src/F2837xD_Headers_nonBIOS_cpu1.cmd" targetDirectory="" />
-    <file action="link" path="../src/F2837xD_CodeStartBranch.asm"    targetDirectory="device" />
-    <file action="link" path="../src/F2837xD_usDelay.asm"            targetDirectory="device" />
-    <file action="link" path="../src/F2837xD_SysCtrl.c"              targetDirectory="device" />
-    <file action="link" path="../src/F2837xD_PieCtrl.c"              targetDirectory="device" />
-    <file action="link" path="../src/F2837xD_PieVect.c"              targetDirectory="device" />
-    <file action="link" path="../src/F2837xD_DefaultISR.c"           targetDirectory="device" />
-    <file action="link" path="../src/F2837xD_GlobalVariableDefs.c"   targetDirectory="device" />
-    <file action="link" path="../src/F2837xD_Gpio.c"                 targetDirectory="device" />
-    <file action="link" path="../src/F2837xD_CpuTimers.c"            targetDirectory="device" />
-    <file action="copy" path="../src/testTargetConfiguration.ccxml"  targetDirectory="targetConfigs" />
+    <!-- TI device support (C2000Ware, BSD-3-Clause, unchanged) -->
+    <file action="link" path="device/F2837xD_Headers_nonBIOS_cpu1.cmd" targetDirectory="" />
+    <file action="link" path="device/F2837xD_CodeStartBranch.asm"    targetDirectory="device" />
+    <file action="link" path="device/F2837xD_usDelay.asm"            targetDirectory="device" />
+    <file action="link" path="device/F2837xD_SysCtrl.c"              targetDirectory="device" />
+    <file action="link" path="device/F2837xD_PieCtrl.c"              targetDirectory="device" />
+    <file action="link" path="device/F2837xD_PieVect.c"              targetDirectory="device" />
+    <file action="link" path="device/F2837xD_DefaultISR.c"           targetDirectory="device" />
+    <file action="link" path="device/F2837xD_GlobalVariableDefs.c"   targetDirectory="device" />
+    <file action="link" path="device/F2837xD_Gpio.c"                 targetDirectory="device" />
+    <file action="link" path="device/F2837xD_CpuTimers.c"            targetDirectory="device" />
+
+    <!-- target configuration: on-board isolated XDS100v2 probe of the LaunchPad -->
+    <file action="copy" path="targetConfigs/LAUNCHXL_F28379D_XDS100v2.ccxml" targetDirectory="targetConfigs" />
   </project>
 </projectSpec>

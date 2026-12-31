@@ -1,7 +1,7 @@
 /*
  * sapf_rc.c - PLL + repetitive-controller shunt active power filter
- *             (C version of PLL_RC.slx) and the switched power-circuit model
- *             that replaces the SimPowerSystems part for processor-in-the-loop.
+ *             (derived from the Simulink model PLL_RC.slx) and the switched
+ *             power-circuit model that runs on the target for processor-in-the-loop.
  *
  * Rates:
  *   base step h = 5 us (powergui / fixed step / PWM Generator Ts of the SLX):
@@ -142,22 +142,22 @@ void sapf_params_preset(SapfParams *p, int16_t preset)
     p->rc_modified = 0;       /* Delay(199)/FIR2/Gain 2/Sum2 are commented out   */
     p->use_vpcc_ff = 1;       /* RC Control / Sum: RC output + Vpcc              */
     p->ctrl_delay  = 1;       /* the new reference acts one carrier period later.
-                                 Calibrated on the report (Fig. 6.6-6.8): with this
-                                 delay the start-up matches (Vdc ~1100 V at 0.1 s,
-                                 Im at 0 from 0.05 s, ~300 A grid current peak);
-                                 without it Vdc only reaches ~975 V.             */
+                                 With this delay the start-up of the Simulink model
+                                 is reproduced (Vdc ~1100 V at 0.1 s, Im at 0 from
+                                 0.05 s, ~300 A grid current peak); without it Vdc
+                                 only reaches ~980 V.                            */
 
     if (preset == SAPF_PRESET_TUNED) {
-        /* Section 6.7 of the report ("planned tuning"):
+        /* Redesigned outer loop (default preset):
            - DC-link PI slowed to a few hertz of bandwidth, integrator started
              at the expected Im, clamping anti-windup kept;
            - capacitor, measurement filter and reference start at the same
              voltage, so there is no start-up transient;
            - LPF, PI and PLL at the 10 kHz sampling rate of the controller;
            - exact PWM switching instants (see pwm_exact).
-           The one-period delay (ctrl_delay = 1) is the same as in the SLX and
-           is what l = 2 was designed for.
-           The RC itself (kr, l, q, Kr(z)) is left exactly as in the SLX.     */
+           The one-period delay (ctrl_delay = 1) is the same as in the Simulink
+           model and is what l = 2 was designed for.
+           The RC itself (kr, l, q, Kr(z)) is exactly as in the Simulink model. */
         p->Vdc0    = 900.0f;
         p->lpf_start_at_vdc0 = 1;
         p->Kp_vdc  = 0.1f;

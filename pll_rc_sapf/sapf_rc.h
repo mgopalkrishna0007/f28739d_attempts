@@ -13,8 +13,9 @@
  *                      ctrl_at_h = 0 also LPF, PI and PLL (as on a DSP)
  *                      (= one call of sapf_step(), the 10 kHz interrupt)
  *
- * The same files are compiled by the TI C2000 compiler for the F28379D
- * (processor-in-the-loop) and by gcc on a PC (pc_sim/). Float only.
+ * Portable code (single-precision float only): compiled by the TI C2000
+ * compiler for the F28379D (processor-in-the-loop, board layer in main.c).
+ * On the C28x, SAPF_SINPU/SAPF_COSPU/SAPF_SQRT map to TMU/FPU intrinsics.
  *
  * Sign conventions (same as the measurement blocks of the SLX):
  *   ig : grid current, grid -> PCC            ("Three-Phase V-I Measurement")
@@ -236,7 +237,7 @@ typedef struct {
 
 /* presets */
 #define SAPF_PRESET_SLX    0    /* exactly the values of PLL_RC.slx              */
-#define SAPF_PRESET_TUNED  1    /* SLX + the "planned tuning" of the report      */
+#define SAPF_PRESET_TUNED  1    /* redesigned outer loop, exact PWM (default)    */
 
 void sapf_params_preset(SapfParams *p, int16_t preset);
 void sapf_init(SapfState *s, const SapfParams *p);

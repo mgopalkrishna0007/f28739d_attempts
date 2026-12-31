@@ -1,0 +1,13 @@
+# Code Composer Studio build output and workspace files
+CPU1_RAM/
+Debug/
+Release/
+.settings/
+.launches/
+.metadata/
+*.out
+*.map
+*.obj
+*.pp
+*.d
+*.lst
