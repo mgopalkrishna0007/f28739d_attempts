@@ -1,0 +1,385 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage[scaled=0.92]{helvet}   % sans-serif font for diagram labels (matches the plots)
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\newcommand{\Vdc}{V_{dc}}
+\newcommand{\repourl}{\url{https://github.com/mgopalkrishna0007/f28739d_attempts/tree/develop_gopal_TI/pll_rc_sapf}}
+\renewcommand{\algorithmicrequire}{\textbf{Input:}}
+\renewcommand{\algorithmicensure}{\textbf{Output:}}
+
+\begin{document}
+
+\title{Open-Source Repetitive-Control Implementation of a Three-Phase Shunt Active Power Filter on a TI C2000 Microcontroller}
+
+\author{\IEEEauthorblockN{M Gopal Krishna}
+\IEEEauthorblockA{\textit{Department of Electrical Engineering} \\
+\textit{Delhi Technological University}\\
+Delhi, India}
+\and
+\IEEEauthorblockN{Kunal Kulshrestha}
+\IEEEauthorblockA{\textit{Department of Electrical Engineering} \\
+\textit{Delhi Technological University}\\
+Delhi, India}
+\and
+\IEEEauthorblockN{Mukhtiar Singh}
+\IEEEauthorblockA{\textit{Department of Electrical Engineering} \\
+\textit{Delhi Technological University}\\
+Delhi, India}
+}
+
+\maketitle
+
+\begin{abstract}
+Repetitive control suits the periodic current references of shunt active power filters, but published implementations rarely include embedded code, and the step from simulation model to firmware is seldom verified. This paper presents an open-source, reproducible implementation of a three-phase shunt active power filter with a repetitive current controller on a Texas Instruments C2000 microcontroller. The complete control chain, consisting of a phase-locked loop, a DC-link voltage regulator, a unit-vector reference generator, a plug-in repetitive controller and space-vector modulation, is derived from a MATLAB/Simulink model, written in portable C and executed in a 10 kHz interrupt on a TMS320F28379D, where a switched model of the power circuit runs in the same interrupt in a processor-in-the-loop configuration. The controller is designed from a discrete plant model whose predicted sensitivity matches the harmonic attenuation of the implementation within 0.4 dB up to the 49th harmonic. The C code reproduces the transient of the Simulink model, agrees with an independent switched-circuit simulation, and returns identical metrics on the target and on a host computer. With the redesigned outer loop, the grid-current total harmonic distortion falls from 29.9 percent to 3.0 percent at a power factor of 0.9987.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Shunt active power filter, repetitive control, harmonic compensation, embedded implementation, processor-in-the-loop, C2000 microcontroller, open-source software.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Non-linear loads such as diode rectifiers draw distorted currents that increase losses, distort the voltage at the point of common coupling (PCC) and violate harmonic limits \cite{ieee519}. A shunt active power filter (SAPF) injects the harmonic and reactive components of the load current so that the grid supplies a sinusoidal current at unity power factor \cite{akagi1996,aredes1997,patil2017}; the function can also be embedded in grid-interfacing inverters \cite{singh2011}. With reference generation by instantaneous power theory \cite{akagi1984} or by a DC-link regulator with unit vectors \cite{pandove2019}, the quality of compensation is set by the inner current controller.
+
+A PI regulator cannot track the harmonic-rich reference without error, proportional-resonant controllers need one term per harmonic \cite{lascu2007}, and deadbeat or passivity-based schemes depend on accurate models \cite{pandove2019}. A repetitive controller (RC) embeds a model of any signal with a known period, following the internal model principle \cite{francis1975,hara1988}, and rejects all harmonics with a single delay line. Its discrete-time synthesis \cite{tomizuka1989}, robust and shaped-sensitivity designs \cite{kim2001} are documented, and RCs have been applied to SAPFs \cite{pandove2019}, rectifiers \cite{pandove2016} and microgrid inverters \cite{trivedi2017}.
+
+These studies report simulation and hardware results, but the controller code is rarely published. Reproducing them requires re-deriving the delay compensation, sample timing, anti-windup and modulation, which are the details that decide whether an RC converges, and the consistency between simulation model and firmware is seldom quantified. The contributions of this paper are:
+\begin{enumerate}
+\item an open-source, reproducible C implementation of a three-phase SAPF with an RC current controller for the TI TMS320F28379D, with algorithms, a host build and scripts that regenerate every result in this paper;
+\item a model-based RC design whose sensitivity and stability index are computed and validated against the harmonic attenuation measured in the implementation;
+\item the MATLAB/Simulink model of the SAPF, its control architecture and simulation results;
+\item the embedded implementation, with execution and resource figures and results obtained on the target;
+\item a quantitative consistency analysis between the Simulink model, the C code on a host, an independent switched-circuit simulation and the code running on the microcontroller.
+\end{enumerate}
+The work is limited to simulation and processor-in-the-loop (PIL) execution: the power circuit is simulated on the microcontroller, and no physical converter is used.
+
+\section{System Description and Modelling}
+\subsection{Power circuit}
+Table~\ref{tab:system} lists the parameters, which are those of the Simulink model. A three-phase, 50~Hz source with line impedance $R_s$, $L_s$ feeds a diode rectifier with a resistive DC load. A two-level, three-leg inverter with DC-link capacitor $C_{dc}$ is connected to the PCC through the coupling inductors $L_f$. With the filter current $i_f$ defined from the PCC into the inverter and $u$ the inverter pole voltage,
+\begin{equation}
+L_f\frac{di_f}{dt}=v_{pcc}-u-R_f i_f,\qquad i_g=i_L+i_f,
+\label{eq:plant}
+\end{equation}
+where $i_g$ and $i_L$ are the grid and load currents. Neglecting losses, the DC link obeys $C_{dc}\Vdc\,d\Vdc/dt=\sum_{x}u_x i_{f,x}$.
+
+\begin{table}[t]
+\caption{System parameters}
+\label{tab:system}
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+Quantity & Symbol & Value\\
+\midrule
+Grid voltage (peak, phase), frequency & $V_{pk}$, $f_0$ & 311 V, 50 Hz\\
+Line resistance, inductance & $R_s$, $L_s$ & 10 m$\Omega$, 10 $\mu$H\\
+Coupling inductance, switch resistance & $L_f$, $R_f$ & 2 mH, 1 m$\Omega$\\
+DC-link capacitance & $C_{dc}$ & 3400 $\mu$F\\
+Load: diode rectifier, DC resistance & $R_{load}$ & 40 $\Omega$\\
+Sampling and switching frequency & $f_s$ & 10 kHz\\
+Simulink solver step & $h$ & 5 $\mu$s\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Control architecture and reference generation}
+The control follows the indirect scheme of \cite{pandove2019} (Fig.~\ref{fig:control}). The measured $\Vdc$ is filtered by $H(s)=\omega_c/(s+\omega_c)$, $\omega_c=100\pi$~rad/s, which removes the 300~Hz ripple. A PI regulator with output limits $[0,\,30]$~A and clamping anti-windup gives the amplitude $I_m$ of the grid-current reference. A synchronous-frame phase-locked loop (PLL) gives the angle $\theta$ of the PCC voltage and the unit vectors $U_{abc}=[\sin\theta,\ \sin(\theta-2\pi/3),\ \sin(\theta+2\pi/3)]$, and
+\begin{equation}
+i^{*}_{g,abc}=I_m\,U_{abc},\qquad e_{abc}=i^{*}_{g,abc}-i_{g,abc}.
+\label{eq:ref}
+\end{equation}
+Since the grid current is controlled, the load harmonics need not be computed: by (\ref{eq:plant}) the filter supplies $i_L-i_g$. The RC converts $e_{abc}$ into a voltage command, to which the PCC voltage is added as feed-forward before symmetric space-vector modulation.
+
+The power balance $\tfrac32V_{pk}I_m=P_L+P_{loss}$ gives $I_m\approx 14$~A for the 6.55~kW load, and the averaged DC-link dynamics are an integrator with gain $k_v=3V_{pk}/(2C_{dc}\Vdc)=152.5$~V\,s$^{-1}$A$^{-1}$ at 900~V. With the gains of the Simulink model ($K_p=5$, $K_i=10$) the crossover is about 70~Hz, above the fundamental, where the averaged model is invalid and the regulator saturates. The redesigned gains $K_p=0.1$, $K_i=1.0$ give a 2.8~Hz crossover with 57$^\circ$ phase margin, well below the learning dynamics of the RC. The PLL loop filter ($K_p=0.2$, $K_i=0.8$ per unit of $2\pi f_0$) gives a 10~Hz crossover with 86$^\circ$ phase margin.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/control_scheme.pdf}
+\caption{Control architecture: DC-link filter and PI regulator, PLL and unit-vector template, reference currents, repetitive controller and PWM generator.}
+\label{fig:control}
+\end{figure}
+
+\subsection{Simulink model}
+The Simulink model (Fig.~\ref{fig:slxmodel}) uses Simscape Electrical (Specialized Power Systems) with a 5~$\mu$s fixed-step discrete solver. The RC executes at $T_s=100~\mu$s between Rate Transition blocks without data-integrity delay; the PLL, the PI regulator and the PWM Generator (two-level, space-vector, symmetric, 10~kHz) execute at the solver step.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.64\columnwidth]{figures/slx_model.png}\\[-1pt]
+{\footnotesize (a)}\\[2pt]
+\includegraphics[width=\columnwidth]{figures/slx_rc_block.png}\\[-1pt]
+{\footnotesize (b)}
+\caption{Simulink model: (a) complete SAPF model; (b) RC block with enable step, rate transitions, FIR filter $q$, delays $z^{-197}$ and $z^{-2}$, $K_r(z)$, gain $k_r$, PCC-voltage feed-forward and PWM generator.}
+\label{fig:slxmodel}
+\end{figure}
+
+\section{Repetitive Controller Design}
+\subsection{Structure}
+Fig.~\ref{fig:rc} shows the RC as implemented. With $N=f_s/f_0=200$ samples per period, the memory loop accumulates the error filtered by $q(z)$, and the output is taken $l$ samples ahead of the loop delay and shaped by the stabilising filter $K_r(z)$ and the gain $k_r$. Writing the causal FIR filter as $q(z)=z^{-1}Q(z)$ with the zero-phase part
+\begin{equation}
+Q(z)=0.25z+0.5+0.25z^{-1},
+\label{eq:Q}
+\end{equation}
+the controller transfer function is
+\begin{equation}
+C(z)=\frac{V_{rc}(z)}{E(z)}=\frac{k_r\,K_r(z)\,Q(z)\,z^{-N+l}}{1-Q(z)\,z^{-N}} .
+\label{eq:C}
+\end{equation}
+The poles of $1/(1-Q z^{-N})$ at the multiples of $f_0$ provide the high harmonic gain required by the internal model principle \cite{francis1975,hara1988}. The implemented delays are $z^{-197}$ in the forward path and $z^{-l}=z^{-2}$ in the feedback path; with the one-sample group delay of $q$ the loop delay is exactly $1+197+2=N$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\footnotesize, >={Stealth[length=1.8mm]},
+  blk/.style={draw,minimum height=6mm,minimum width=10mm,inner sep=2pt},
+  sum/.style={draw,circle,inner sep=0pt,minimum size=4mm}]
+\node (e) at (0,0) {$e$};
+\node[sum] (s1) at (0.8,0) {};
+\node[blk] (q) at (2.0,0) {$q(z)$};
+\node[blk] (d1) at (3.55,0) {$z^{-(N-l-1)}$};
+\node[blk] (d2) at (3.55,-0.95) {$z^{-l}$};
+\node[blk] (kr) at (5.25,0) {$K_r(z)$};
+\node[blk] (g) at (6.45,0) {$k_r$};
+\node[sum] (s2) at (7.35,0) {};
+\node (v) at (7.35,0.75) {$v_{pcc}$};
+\node (out) at (8.3,0) {$u^{*}$};
+\draw[->] (e) -- (s1); \draw[->] (s1) -- (q); \draw[->] (q) -- (d1);
+\draw[->] (d1) -- (kr); \draw[->] (kr) -- (g); \draw[->] (g) -- (s2); \draw[->] (s2) -- (out);
+\draw[->] (v) -- (s2);
+\coordinate (tap) at (4.55,0);
+\fill (tap) circle (0.9pt);
+\draw[->] (tap) |- (d2); \draw[->] (d2) -| (s1);
+\node[font=\sffamily\scriptsize] at (0.6,0.22) {$+$};
+\node[font=\sffamily\scriptsize] at (0.62,-0.3) {$+$};
+\node[font=\sffamily\scriptsize] at (7.15,0.22) {$+$};
+\node[font=\sffamily\scriptsize] at (7.13,-0.24) {$+$};
+\draw[decorate,decoration={brace,amplitude=3pt,mirror},gray] (1.4,-1.35) -- (4.75,-1.35) node[midway,below=2pt,text=gray]{memory loop: $N$ samples};
+\end{tikzpicture}
+\caption{Implemented repetitive controller. The delay line accumulates the filtered error over one fundamental period; the output, taken $l$ samples ahead, is shaped by $K_r(z)$ and $k_r$ and added to the PCC-voltage feed-forward.}
+\label{fig:rc}
+\end{figure}
+
+\subsection{Plant model and stabilising filter}
+Duty cycles computed from the samples at instant $k$ are applied during $[k+1,k+2]$, and the current is sampled at the carrier valley, where it equals its period average \cite{buso2006}. The zero-order-hold equivalent of (\ref{eq:plant}) from the voltage command to the sampled grid current is then
+\begin{equation}
+G(z)=-\frac{1-a}{R}\,\frac{z^{-2}}{1-a z^{-1}},\qquad a=e^{-RT_s/L},
+\label{eq:G}
+\end{equation}
+with $L=L_s+L_f=2.01$~mH, $R=R_s+R_f$, and the load current acting as an output disturbance. The minus sign reflects that a larger inverter voltage reduces the current drawn from the grid. $K_r(z)$ inverts the inductive branch by trapezoidal discretisation of $v=Ri+L\,di/dt$ (with $R=10$~m$\Omega$):
+\begin{equation}
+K_r(z)=\Big(\frac{L}{T_s}+\frac{R}{2}\Big)-\Big(\frac{L}{T_s}-\frac{R}{2}\Big)z^{-1}=20.105-20.095\,z^{-1},
+\label{eq:Kr}
+\end{equation}
+so that $K_r(z)G(z)\approx-z^{-2}$. The lead $l=2$ cancels this two-sample delay, and the negative gain $k_r=-0.7$ restores negative feedback, giving $1-k_r z^{l}K_rG\approx0.3$.
+
+\subsection{Sensitivity and stability}
+With $C(z)$ from (\ref{eq:C}) and $G(z)$ from (\ref{eq:G}), the error is $E=S\,(I^{*}_g-I_L)$ with
+\begin{equation}
+S(z)=\frac{1-Q z^{-N}}{1-Q z^{-N}\big[1-k_r z^{l}K_r(z)G(z)\big]} .
+\label{eq:S}
+\end{equation}
+Since $i^{*}_g$ is sinusoidal, every harmonic $h\ge2$ of the grid current satisfies
+\begin{equation}
+I_{g,h}=S\!\left(e^{j2\pi hf_0T_s}\right)I_{L,h},
+\label{eq:harm}
+\end{equation}
+so $|S|$ is the harmonic attenuation of the filter. A sufficient stability condition \cite{tomizuka1989,pandove2019} is
+\begin{equation}
+\left|\,Q(e^{j\omega T_s})\big[1-k_r e^{j\omega lT_s}K_r(e^{j\omega T_s})G(e^{j\omega T_s})\big]\right|<1\quad\forall\,\omega ,
+\label{eq:stab}
+\end{equation}
+and the left side, the stability index, also bounds the factor by which a periodic error contracts per period. Fig.~\ref{fig:freq} shows both functions. $|S|$ has notches at every multiple of 50~Hz, $-69$~dB at the fundamental, $-41$~dB at the 5th, $-28$~dB at the 11th and $-5$~dB at the 49th harmonic, the depth decreasing with $|Q|$. The index peaks at 0.33 for $l=2$, against 0.68 for $l=1$ or 3 and 1.11 for $l=0$ or 4, which confirms the choice of $l$. For $l=2$ it remains below 0.65 when the plant inductance deviates from its nominal value by factors between 0.5 and 2.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_frequency.pdf}
+\caption{Frequency response of the current loop: (a) model sensitivity $|S|$ and measured ratio of grid- to load-current harmonics of the C implementation ($h=5,7,\ldots,49$, mean of three phases); (b) stability index of (\ref{eq:stab}) for $l=0,\ldots,4$ ($l=0$ and 4, and $l=1$ and 3, coincide).}
+\label{fig:freq}
+\end{figure}
+
+\section{Embedded Implementation}
+\begin{figure*}[t]
+\centering
+\begin{tabular}{@{}c@{\hspace{2mm}}c@{}}
+\includegraphics[height=2.75cm]{figures/slx_vdc.png} &
+\includegraphics[height=2.75cm]{figures/fig_slx_c_vdc.pdf}\\[-1pt]
+{\footnotesize (a)} & {\footnotesize (b)}\\[1pt]
+\includegraphics[height=1.42cm]{figures/slx_im.png} &
+\includegraphics[height=2.45cm]{figures/fig_slx_c_im.pdf}\\[-1pt]
+{\footnotesize (c)} & {\footnotesize (d)}
+\end{tabular}
+\caption{Simulink model and C implementation with the parameters of the Simulink model: (a) Simulink scope of $\Vdc$ (V) and (b) $\Vdc$ of the C code and of the independent reference; (c) Simulink scope of $I_m$ (A) and (d) $I_m$ of the C code and of the reference. Time axes 0--2~s.}
+\label{fig:slxc}
+\end{figure*}
+\subsection{Software architecture}
+A portable core, \texttt{sapf\_rc.c/.h}, compiles unchanged for the C28x and for a host computer; a board layer, \texttt{main.c}, holds the clock, interrupt, ePWM and DAC set-up, with a linker command file and a Code Composer Studio project. Each Simulink block maps to one function (\texttt{sapf\_block\_lpf}, \texttt{\_pi}, \texttt{\_pll}, \texttt{\_rc}, \texttt{\_pwm\_sample}, \texttt{\_pwm\_gates}). Parameters are kept in one structure, editable at run time from the debugger, and states in another. Single-precision arithmetic runs on the FPU, and sine and cosine use the trigonometric math unit (TMU) \cite{ti_ds}.
+
+\subsection{Timing}
+ePWM1--3 run in up-down count mode with a 100~MHz time base and a period of 5000 counts, i.e. a 10~kHz carrier \cite{ti_ds}. ePWM1 interrupts at every counter zero, which is the centre of the zero vector, so the samples are free of switching ripple. The compare registers are shadow-loaded at the next zero, which realises the one-period delay of (\ref{eq:G}). Algorithm~\ref{alg:isr} lists the interrupt. The modulation index is $m_x=(v_{rc,x}+v_{pcc,x})/(\Vdc/2)$, and the min--max zero-sequence term $-\tfrac12(\max m+\min m)$ makes sinusoidal comparison equivalent to symmetric space-vector modulation. The PI regulator uses forward Euler integration with clamping, and the filter uses the exact discretisation $v_{dc,f}\leftarrow v_{dc,f}+(1-e^{-\omega_cT_s})(\Vdc-v_{dc,f})$.
+
+\begin{algorithm}[t]
+\caption{10 kHz interrupt service routine}
+\label{alg:isr}
+\begin{algorithmic}[1]
+\REQUIRE samples $v_{pcc}$, $i_g$, $\Vdc$ at the counter zero
+\ENSURE compare values of ePWM1--3
+\STATE $v_{dc,f}\leftarrow$ LPF$(\Vdc)$; $I_m\leftarrow$ PI$(V^{*}_{dc}-v_{dc,f})$, clamped to $[0,30]$~A
+\STATE $(\theta,U_{abc})\leftarrow$ PLL$(v_{pcc})$ \COMMENT{TMU sin/cos}
+\FOR{$x\in\{a,b,c\}$}
+\STATE $e_x\leftarrow I_mU_x-i_{g,x}$
+\STATE $v_{rc,x}\leftarrow k_r(b_0\,s_x[w{+}1{+}l]+b_1\,s_x^{-})$; $s_x^{-}\leftarrow s_x[w{+}1{+}l]$
+\STATE $s_x[w]\leftarrow q\big(e_x+s_x[w{+}1]\big)$ \COMMENT{indices mod $N$}
+\STATE $m_x\leftarrow(v_{rc,x}+v_{pcc,x})/(v_{dc,f}/2)$
+\ENDFOR
+\STATE $w\leftarrow(w+1)\bmod N$; add the min--max zero sequence to $m_{abc}$
+\STATE load $\mathrm{CMPA}_x=T_{PRD}\,(1-d_x)$ with $d_x=\tfrac12(1+m_x)$ of the previous sample
+\STATE PIL only: advance the circuit model by $20\times5~\mu$s; write the logs
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Repetitive controller memory}
+Both delays share one ring buffer of $N$ samples per phase. With $w$ the slot of the oldest sample, the sample delayed by $D$ steps is at $(w+N-D)\bmod N$, so the feedback tap ($D=N-1$) and the output tap ($D=N-1-l$) are read at $w+1$ and $w+1+l$: two reads and one write per phase and sample. The static buffer holds 256 entries per phase, so $N$ can be changed for other grid or sampling frequencies.
+
+\subsection{Processor-in-the-loop circuit model}
+For PIL execution the power circuit is integrated in the same interrupt in 20 sub-steps of 5~$\mu$s, with inductor states $\lambda=(L_s+L_f)\,i_f+L_s i_L$ that stay continuous through the diode commutations (overlap resolved through $L_sL_f/(L_s+L_f)$). The inverter voltage of each sub-step uses the conducting fraction from the exact carrier crossing of $m_x$, representing the 10~ns ePWM resolution. On hardware this block is replaced by ADC readings; the controller code is unchanged.
+
+\subsection{Monitoring and reproducibility}
+A background loop computes per-cycle THD (harmonics 2--50 \cite{ieee519}), rms values and power factor by DFT. Twelve 1000-point scope buffers (one period of $v_{pcc}$, $i_g$, $i_L$, $i_f$) and four 20~s trend buffers occupy 80~kB of RAM and are read by Code Composer Studio through the on-board XDS110 probe while the processor runs. On a host, a harness compiles the same \texttt{sapf\_rc.c} and runs block tests, the independent reference model and the scripts that produce Figs.~\ref{fig:freq}--\ref{fig:tuned} and \ref{fig:track}. Sources, project files and scripts are available at \repourl.
+
+\begin{table}[t]
+\caption{Controller parameters (released code)}
+\label{tab:ctrl}
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+Parameter & Simulink model & Redesigned (default)\\
+\midrule
+RC: $N$, $l$, $k_r$ & \multicolumn{2}{l}{200, 2, $-0.7$}\\
+RC: $q(z)$, $K_r(z)$ & \multicolumn{2}{l}{$[0.25\ 0.5\ 0.25]$, $20.105-20.095z^{-1}$}\\
+PI $K_p$, $K_i$ (limits 0--30 A) & 5, 10 & 0.1, 1.0\\
+Initial $I_m$; $\Vdc$; LPF state & 0 A; 750 V; 0 V & 14 A; 900 V; 900 V\\
+PI and PLL rate & 5 $\mu$s & 100 $\mu$s\\
+PWM switching instants & 5 $\mu$s grid & exact (ePWM)\\
+RC enable time & 0.1 s & 0 s\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Results}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_tuned.pdf}
+\caption{C implementation with the redesigned outer loop at $V^{*}_{dc}=900$~V: (a) grid currents at start-up; (b) load, filter and grid currents of phase a and scaled PCC voltage in steady state; (c) harmonic spectra of the load and grid currents in percent of the fundamental (mean of three phases, 1--3~s).}
+\label{fig:tuned}
+\end{figure*}
+\subsection{Frequency-domain validation}
+Fig.~\ref{fig:freq}(a) compares the measured ratio $|I_{g,h}|/|I_{L,h}|$ of the C implementation in steady state at 900~V with $|S|$ from (\ref{eq:S}): they agree within 0.4~dB from the 5th to the 49th harmonic, and (\ref{eq:harm}) with the measured load harmonics predicts a grid-current THD of 3.01~\% against 2.99~\% measured. The harmonic performance is thus explained by the linear design of Section~III, including the effect of $q$.
+
+\subsection{Simulink model and C implementation}
+To verify the conversion, the C code was run with the parameters of the Simulink model (Table~\ref{tab:ctrl}, left column), including the 5~$\mu$s PWM grid and 5~$\mu$s execution of PI and PLL. The outer loop is then in a limit cycle, a demanding test because it depends on saturation, anti-windup and timing. Fig.~\ref{fig:slxc} and Table~\ref{tab:slxc} compare the Simulink scopes with the C code and with the independent reference model, which solves the switched circuit with backward-Euler companion models at 1~$\mu$s and was written from the block diagram rather than from the C code. The transient features agree, including the 23 regulator saturation cycles between 0.3 and 2~s. One modelling choice was fixed by this comparison: the reference computed at instant $k$ is applied one carrier period later. Without this delay the C model reaches a DC-link peak of about 980~V instead of 1100~V. The same delay is inherent in the DSP implementation.
+
+
+
+\begin{table}[t]
+\caption{Transient with the parameters of the Simulink model}
+\label{tab:slxc}
+\centering
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Feature & Simulink$^{\dagger}$ & C code & Reference\\
+\midrule
+Min. $\Vdc$ (V) & $\approx$500 & 484 & 482\\
+Max. $\Vdc$ (V); time (s) & $\approx$1120, 0.11 & 1107, 0.112 & 1101, 0.112\\
+$\Vdc$ band for $t>0.3$ s (V) & 833--968 & 813--969 & 827--980\\
+$I_m$ leaves 30 A at (s) & 0.053 & 0.050 & 0.051\\
+$I_m$ rises again at (s) & 0.27 & 0.30 & 0.30\\
+$I_m$ pulses, 0.3--2 s & 23 & 23 & 25\\
+Peak grid current (A) & $\approx$305 & 308 & 309\\
+\bottomrule
+\multicolumn{4}{@{}l}{\footnotesize $^{\dagger}$Extracted from the scope images; $\approx$: read visually.}
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[height=3.2cm]{figures/ccs_watch.png}\hfill
+\includegraphics[height=3.2cm]{figures/ccs_ig.png}
+\caption{Execution on the TMS320F28379D observed in Code Composer Studio: (left) expressions window with $\Vdc$, $I_m$, THD, power factor, PLL frequency and interrupt time; (right) live graph of the grid currents of the three phases (A) over one fundamental period, 1000 samples at 20~$\mu$s.}
+\label{fig:ccs}
+\end{figure*}
+\subsection{Effect of the outer loop and of the PWM resolution}
+Table~\ref{tab:ablation} isolates the two changes of the redesigned configuration (host build, $V^{*}_{dc}=900$~V). With the Simulink gains the regulator output alternates between its limits. With switching instants on the 5~$\mu$s solver grid, the symmetric pulse width changes in steps of 10~$\mu$s (10~\% of the carrier period), which is too coarse for the RC; the independent reference reproduces this case (THD 70.4~\%, power factor 0.325). Only the redesigned regulator combined with exact switching instants, as produced by the ePWM, gives a converged RC.
+
+\begin{table}[t]
+\caption{Steady state ($t=2$--3 s) for four configurations}
+\label{tab:ablation}
+\centering
+\begin{tabular}{@{}llccc@{}}
+\toprule
+PI gains & PWM instants & THD$^{\ddagger}$ (\%) & PF & $I_m$ range (A)\\
+\midrule
+Simulink & 5 $\mu$s grid & 66 & 0.26 & 0--30\\
+Simulink & exact & 25 & 0.77 & 0--30\\
+Redesigned & 5 $\mu$s grid & 73 & 0.31 & 9.3--18.0\\
+Redesigned & exact & 3.0 & 0.999 & 14.1\\
+\bottomrule
+\multicolumn{5}{@{}l}{\footnotesize $^{\ddagger}$Grid current, mean of phases; indicative if not converged.}
+\end{tabular}
+\end{table}
+
+\subsection{Performance of the embedded controller}
+Fig.~\ref{fig:tuned} shows the redesigned configuration. With capacitor, filter state and reference initialised at 900~V and the integrator at 14~A, the start-up grid current stays below about 50~A and is sinusoidal after about 0.25~s. In steady state it is in phase with the PCC voltage; the load-current THD of 29.9~\% is reduced to 3.0~\% (2.92, 3.18, 2.91~\% in phases a, b, c), the power factor is 0.9987 and the DC-link ripple is 0.27~V peak to peak.
+
+Fig.~\ref{fig:track} shows the response to DC-link reference steps (900, 1000, 800, 700, 1100, 900~V) and, in a separate run at 900~V, to a load step from 40 to 20~$\Omega$. Each reference step settles without steady-state error in 0.44--0.69~s (2~\% band) with 13--70~\% overshoot; an integral gain of 0.3 lowers the overshoot to 5--30~\% at 0.53--0.79~s settling. After the load step the 5th grid-current harmonic falls from 3.29~A to 0.89~A within one period, a contraction of 0.27 against the predicted index of 0.30, and settles at 0.058~A ($|S|\,I_{L,5}=0.057$~A predicted). $\Vdc$ dips to 769~V while $I_m$ briefly reaches its 30~A limit, returns within 2~V after 0.75~s, and the THD returns to about 3~\%.
+
+
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_tracking.pdf}
+\caption{C implementation with the redesigned outer loop: (a) DC-link voltage and reference steps; (b) regulator output $I_m$.}
+\label{fig:track}
+\end{figure}
+
+\subsection{Consistency between models and target}
+Table~\ref{tab:consist} compares the steady state at 900~V. The host build agrees with the independent reference within 0.01 percentage points of THD and 0.6~\% in $I_m$; over 3~s the largest $\Vdc$ difference is 0.85~V, and the rms grid-current difference over the last cycle is 0.08~A (rms value 10.06~A). The values read from the TMS320F28379D (Fig.~\ref{fig:ccs}) are identical to those of the host build to the displayed precision, so the compiler, the single-precision arithmetic and the TMU functions do not alter the behaviour.
+
+\begin{table}[t]
+\caption{Steady state at $V^{*}_{dc}=900$ V}
+\label{tab:consist}
+\centering
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Quantity & Reference & Host C & TI target\\
+\midrule
+Grid THD a/b/c (\%) & 2.91/3.17/2.90 & 2.92/3.18/2.91 & 2.92/3.18/2.91\\
+Load THD (\%) & 29.87 & 29.92 & 29.92\\
+Power factor & 0.9987 & 0.9987 & 0.9987\\
+$I_m$ (A) & 14.21 & 14.12 & 14.12\\
+PLL frequency (Hz) & 50.00 & 50.0009 & 50.0009\\
+Filtered $\Vdc$ (V) & 900.0 & 900.0 & 899.98\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Execution on the TMS320F28379D}
+Fig.~\ref{fig:ccs} shows the expressions window and a live graph of the grid-current buffer while CPU1 runs at 200~MHz. The interrupt time, read from the ePWM time base, was 99.3~$\mu$s (maximum 100~$\mu$s, the end of the measurement range). It includes the 20 circuit sub-steps and the logging; the controller share was not measured separately. Since the circuit advances in fixed steps of simulated time, an overrun slows the simulation relative to real time without changing results. No over-modulation occurred. The reading of 903.99~V for the filtered $\Vdc$ in Fig.~\ref{fig:ccs} is a non-atomic debugger read: its low 16-bit word belongs to 899.991~V, its high word to a value just above 900~V.
+
+
+
+\section{Conclusion}
+An open-source implementation of a three-phase SAPF with repetitive current control on a TI C2000 microcontroller has been presented, from the Simulink model to code executing in a 10~kHz interrupt. The RC, with a lead that cancels the two-sample delay of regular-sampled PWM, has a predicted sensitivity matching the measured harmonic attenuation within 0.4~dB and a stability index of 0.33 that tolerates inductance errors of a factor of two. The C code reproduces the Simulink transient, agrees with an independent switched simulation and gives identical results on host and target. Both a slow DC-link loop and exact switching instants proved necessary for convergence; with them the grid-current THD falls from 29.9~\% to 3.0~\%. The results are limited to simulation and PIL execution. Future work will connect the controller to a laboratory inverter through the ADCs, move the circuit model to the second core to restore real-time margin, and evaluate refined RC designs on the released code base.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
